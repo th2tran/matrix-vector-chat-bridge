@@ -1,0 +1,12 @@
+[
+  {
+    "matrix_room": "!room1:example.org",
+    "community_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "channel_id": "1111111111111111111111111111111111111111111111111111111111111111"
+  },
+  {
+    "matrix_room": "!room2:example.org",
+    "community_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "channel_id": "2222222222222222222222222222222222222222222222222222222222222222"
+  }
+]

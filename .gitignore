@@ -1,0 +1,9 @@
+/target
+/.env
+/matrix_store
+/vector_store
+/vector-worker/target
+/data/matrix_store
+/data/vector_store
+/data/bridge.log*
+/bridge-mappings.json
