@@ -5,6 +5,7 @@ fn main() {
     println!("cargo:rerun-if-changed=vector-worker/Cargo.lock");
     println!("cargo:rerun-if-changed=vector-worker/src");
     println!("cargo:rerun-if-changed=src/protocol.rs");
+    println!("cargo:rerun-if-changed=src/emoji.rs");
 
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let worker = root.join("vector-worker");

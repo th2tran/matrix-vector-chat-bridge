@@ -1,3 +1,5 @@
+#[path = "../../src/emoji.rs"]
+mod emoji;
 #[path = "../../src/protocol.rs"]
 mod protocol;
 
@@ -75,6 +77,11 @@ fn mention_spans(message: &Message) -> Vec<(usize, &str)> {
 
 fn render_mentions(message: &Message, names: &HashMap<String, String>) -> String {
     let text = &message.content;
+    let custom = message
+        .emoji_tags
+        .iter()
+        .map(|tag| tag.shortcode.clone())
+        .collect();
     let mut rendered = String::new();
     let mut cursor = 0;
     for (at, npub) in mention_spans(message) {
@@ -83,7 +90,7 @@ fn render_mentions(message: &Message, names: &HashMap<String, String>) -> String
             if name.is_empty() {
                 continue;
             }
-            rendered.push_str(&text[cursor..at]);
+            rendered.push_str(&emoji::convert_shortcodes(&text[cursor..at], &custom));
             rendered.push('@');
             rendered.push_str(name);
             rendered.push_str(" (");
@@ -92,7 +99,7 @@ fn render_mentions(message: &Message, names: &HashMap<String, String>) -> String
             cursor = at + 1 + npub.len();
         }
     }
-    rendered.push_str(&text[cursor..]);
+    rendered.push_str(&emoji::convert_shortcodes(&text[cursor..], &custom));
     rendered
 }
 
@@ -288,15 +295,19 @@ async fn main() -> Result<()> {
                         .then(|| msg.message.replied_to.clone());
                     let mut reply_content = msg.message.replied_to_content.clone();
                     let mut reply_sender = msg.message.replied_to_npub.clone();
+                    let mut reply_emoji = msg.message.replied_to_emoji_tags.clone().unwrap_or_default();
                     if reply_content.is_none() {
                         if let Some(parent) = &reply_to {
                             if let Some(original) = bot.message(parent).await.filter(|m| m.chat_id == msg.chat_id) {
                                 reply_content = Some(original.message.content);
                                 reply_sender = original.message.npub;
+                                reply_emoji = original.message.emoji_tags;
                             }
                         }
                     }
                     let reply_quote = reply_content.filter(|s| !s.is_empty()).map(|content| {
+                        let custom = reply_emoji.iter().map(|tag| tag.shortcode.clone()).collect();
+                        let content = emoji::convert_shortcodes(&content, &custom);
                         match reply_sender.filter(|s| !s.is_empty()) {
                             Some(sender) => format!("{sender}: {content}"),
                             None => content,
@@ -432,6 +443,24 @@ mod tests {
             )
         );
         assert_eq!(render_mentions(&message, &HashMap::new()), message.content);
+    }
+
+    #[test]
+    fn standard_emoji_convert_without_replacing_custom_emoji_or_names() {
+        let alice = format!("npub1{}", "q".repeat(58));
+        let message = Message {
+            content: format!("@{alice} :fire: :rocket: `:rocket:`"),
+            emoji_tags: serde_json::from_value(serde_json::json!([
+                {"shortcode": "fire", "url": "https://example.org/custom"}
+            ]))
+            .unwrap(),
+            ..Default::default()
+        };
+        let names = HashMap::from([(alice.clone(), ":rocket: Alice".to_owned())]);
+        assert_eq!(
+            render_mentions(&message, &names),
+            format!("@:rocket: Alice ({alice}) :fire: 🚀 `:rocket:`")
+        );
     }
 
     #[tokio::test]

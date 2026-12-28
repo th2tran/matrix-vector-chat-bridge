@@ -146,8 +146,14 @@ end-to-end encryption. The bridge only forwards new text messages and ignores
 messages it bridged itself to avoid loops. Vector messages include the sender's
 profile name when available and always retain their npub when known. Profile
 names are not verified identities. Vector user mentions also include the
-resolved profile name alongside the npub when available. Delivery is best
-effort; failed sends are logged and are not retried.
+resolved profile name alongside the npub when available. Unicode emoji are
+preserved, and recognized GitHub-style standard shortcodes such as `:fire:`
+are converted to Unicode on both sides. Unknown and custom image emoji
+shortcodes are left as text; custom emoji images are not bridged. Shortcodes in
+code and links are preserved. When a Matrix message uses the same shortcode for
+an image or protected text and a standard emoji, it is left unchanged to avoid
+altering the protected content. Delivery is best effort; failed sends are logged
+and are not retried.
 
 ## Release
 

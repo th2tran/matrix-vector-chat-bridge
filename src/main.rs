@@ -1,8 +1,9 @@
+mod emoji;
 mod origins;
 mod protocol;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env, fs,
     io::{ErrorKind, Write},
     path::Path,
@@ -22,8 +23,8 @@ use matrix_sdk::{
             AnySyncMessageLikeEvent, AnySyncTimelineEvent, SyncMessageLikeEvent,
             relation::Reply as MatrixReply,
             room::message::{
-                MessageType, OriginalSyncRoomMessageEvent, Relation, RoomMessageEventContent,
-                sanitize::remove_plain_reply_fallback,
+                FormattedBody, MessageFormat, MessageType, OriginalSyncRoomMessageEvent, Relation,
+                RoomMessageEventContent, sanitize::remove_plain_reply_fallback,
             },
         },
     },
@@ -31,6 +32,7 @@ use matrix_sdk::{
 use nostr_sdk::prelude::{Keys, ToBech32};
 use origins::{BridgeOrigins, EventOrigin};
 use protocol::{Command, Event, Mapping, PREFIX};
+use ruma_html::{Html, NodeData};
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -44,6 +46,52 @@ use tracing_subscriber::fmt::writer::MakeWriterExt;
 struct Routes {
     to_vector: HashMap<OwnedRoomId, (String, String)>,
     to_matrix: HashMap<String, OwnedRoomId>,
+}
+
+fn matrix_custom_emoji(formatted: Option<&FormattedBody>) -> HashSet<String> {
+    let Some(formatted) = formatted.filter(|body| body.format == MessageFormat::Html) else {
+        return HashSet::new();
+    };
+    let html = Html::parse(&formatted.body);
+    let mut nodes: Vec<_> = html.children().map(|node| (node, false)).collect();
+    let mut custom = HashSet::new();
+    while let Some((node, mut protected)) = nodes.pop() {
+        match node.data() {
+            NodeData::Element(element) => {
+                let tag = element.name.local.as_ref();
+                protected |= matches!(tag, "code" | "pre" | "a");
+                if tag == "img" {
+                    for attr in element.attrs.borrow().iter() {
+                        if attr.name.local.as_ref() == "alt" {
+                            if let Some(name) = attr
+                                .value
+                                .strip_prefix(':')
+                                .and_then(|value| value.strip_suffix(':'))
+                            {
+                                custom.insert(name.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            NodeData::Text(text) if protected => {
+                let text = text.borrow();
+                let mut remaining = text.as_ref();
+                while let Some((_, rest)) = remaining.split_once(':') {
+                    let Some((name, rest)) = rest.split_once(':') else {
+                        break;
+                    };
+                    if !name.is_empty() {
+                        custom.insert(name.to_owned());
+                    }
+                    remaining = rest;
+                }
+            }
+            _ => {}
+        }
+        nodes.extend(node.children().map(|child| (child, protected)));
+    }
+    custom
 }
 
 fn matrix_reply_target(content: &RoomMessageEventContent) -> Option<&EventId> {
@@ -130,6 +178,7 @@ async fn matrix_quote(room: &Room, event_id: &EventId) -> Option<String> {
         } else {
             &text.body
         };
+        let body = emoji::convert_shortcodes(body, &matrix_custom_emoji(text.formatted.as_ref()));
         Some(format!("{}: {body}", event.sender))
     } else {
         None
@@ -611,7 +660,8 @@ async fn run() -> Result<()> {
                 } else {
                     &text.body
                 };
-                let message = format!("[{}]: {stripped}", ev.sender.localpart());
+                let custom_emoji = matrix_custom_emoji(text.formatted.as_ref());
+                let message = format!("[{}]: {}", ev.sender.localpart(), emoji::convert_shortcodes(stripped, &custom_emoji));
                 let (reply_to, message) = if let Some(parent) = reply_to {
                     let link = wait_for_link(
                         || origins.linked_vector(room.room_id().as_str(), channel_id, parent.as_str()),
@@ -623,7 +673,7 @@ async fn run() -> Result<()> {
                             warn!("No bridged Vector message found for Matrix reply target {parent} in {}; forwarding without a native reply", room.room_id());
                             let legacy_quote = &text.body[..text.body.len() - stripped.len()];
                             let fallback = if !legacy_quote.is_empty() {
-                                format!("{legacy_quote}{message}")
+                                format!("{}{message}", emoji::convert_shortcodes(legacy_quote, &custom_emoji))
                             } else if let Some(quote) = matrix_quote(&room, &parent).await {
                                 quoted_message(&quote, &message)
                             } else {
@@ -703,6 +753,22 @@ mod tests {
             r#"{"user_id":"@bridge:example.org","device_id":"TESTDEVICE","access_token":"test-token"}"#,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn matrix_preserves_custom_emoji_and_formatted_code() {
+        let formatted = FormattedBody::html(
+            r#"<img data-mx-emoticon src="mxc://example/image" alt=":fire:"> <code>:rocket:</code> <a href="https://example.org">:smile:</a>"#,
+        );
+        let protected = matrix_custom_emoji(Some(&formatted));
+        assert_eq!(
+            emoji::convert_shortcodes(":fire: :rocket: :smile: :heart:", &protected),
+            ":fire: :rocket: :smile: ❤️"
+        );
+        assert_eq!(
+            emoji::convert_shortcodes(":fire:", &matrix_custom_emoji(None)),
+            "🔥"
+        );
     }
 
     #[test]
