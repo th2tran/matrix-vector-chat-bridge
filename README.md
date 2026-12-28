@@ -111,8 +111,9 @@ audiences must be authorized to see the messages, even when both sides use
 end-to-end encryption. The bridge only forwards new text messages and ignores
 messages it bridged itself to avoid loops. Vector messages include the sender's
 profile name when available and always retain their npub when known. Profile
-names are not verified identities. Delivery is best effort; failed sends are
-logged and are not retried.
+names are not verified identities. Vector user mentions also include the
+resolved profile name alongside the npub when available. Delivery is best
+effort; failed sends are logged and are not retried.
 
 ## Release
 

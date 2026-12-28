@@ -13,9 +13,10 @@ use anyhow::{Context, Result, bail};
 use protocol::{Command, Event, Mapping, PREFIX};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    sync::mpsc,
+    sync::{Semaphore, mpsc},
+    task::JoinSet,
 };
-use vector_sdk::{BotEvent, SlimProfile, VectorBot};
+use vector_sdk::{BotEvent, Message, SlimProfile, VectorBot};
 
 fn profile_name(profile: &SlimProfile) -> Option<String> {
     [&profile.display_name, &profile.name, &profile.nickname]
@@ -31,10 +32,7 @@ fn format_sender(npub: &str, profile: Option<&SlimProfile>) -> String {
     }
 }
 
-async fn sender_label(bot: &VectorBot, npub: Option<&str>) -> String {
-    let Some(npub) = npub.filter(|npub| !npub.is_empty()) else {
-        return "Vector".into();
-    };
+async fn resolve_profile(bot: &VectorBot, npub: &str) -> Option<SlimProfile> {
     let mut profile = bot.cached_profile(npub).await;
     if profile.as_ref().and_then(profile_name).is_none() {
         match tokio::time::timeout(Duration::from_secs(20), bot.fetch_profile(npub)).await {
@@ -42,7 +40,106 @@ async fn sender_label(bot: &VectorBot, npub: Option<&str>) -> String {
             Err(_) => eprintln!("Timed out fetching Vector profile for {npub}"),
         }
     }
-    format_sender(npub, profile.as_ref())
+    profile
+}
+
+async fn sender_label(bot: &VectorBot, npub: Option<&str>) -> String {
+    let Some(npub) = npub.filter(|npub| !npub.is_empty()) else {
+        return "Vector".into();
+    };
+    format_sender(npub, resolve_profile(bot, npub).await.as_ref())
+}
+
+fn mention_spans(message: &Message) -> Vec<(usize, &str)> {
+    let text = &message.content;
+    message
+        .mentioned_npubs()
+        .into_iter()
+        .filter_map(|npub| {
+            let start = npub.as_ptr() as usize - text.as_ptr() as usize;
+            let at = start.checked_sub(1)?;
+            if text.as_bytes()[at] != b'@' {
+                return None;
+            }
+            if text[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|c| matches!(c, '/' | '=' | '?' | '&' | '#' | '%' | '.' | '-' | '_'))
+            {
+                return None;
+            }
+            Some((at, npub))
+        })
+        .collect()
+}
+
+fn render_mentions(message: &Message, names: &HashMap<String, String>) -> String {
+    let text = &message.content;
+    let mut rendered = String::new();
+    let mut cursor = 0;
+    for (at, npub) in mention_spans(message) {
+        if let Some(name) = names.get(npub) {
+            let name = name.trim_start_matches('@');
+            if name.is_empty() {
+                continue;
+            }
+            rendered.push_str(&text[cursor..at]);
+            rendered.push('@');
+            rendered.push_str(name);
+            rendered.push_str(" (");
+            rendered.push_str(npub);
+            rendered.push(')');
+            cursor = at + 1 + npub.len();
+        }
+    }
+    rendered.push_str(&text[cursor..]);
+    rendered
+}
+
+async fn render_message(bot: &VectorBot, message: &Message) -> String {
+    let mut tasks = JoinSet::new();
+    let mut seen = HashSet::new();
+    let limit = Arc::new(Semaphore::new(8));
+    for (_, npub) in mention_spans(message) {
+        if !seen.insert(npub.to_owned()) {
+            continue;
+        }
+        let npub = npub.to_owned();
+        let bot = bot.clone();
+        let limit = limit.clone();
+        tasks.spawn(async move {
+            let _permit = match limit.acquire_owned().await {
+                Ok(permit) => permit,
+                Err(error) => {
+                    eprintln!("Cannot resolve Vector mention profile: {error}");
+                    return (npub, None);
+                }
+            };
+            let name = resolve_profile(&bot, &npub)
+                .await
+                .as_ref()
+                .and_then(profile_name);
+            (npub, name)
+        });
+    }
+
+    let mut names = HashMap::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while !tasks.is_empty() {
+        match tokio::time::timeout_at(deadline, tasks.join_next()).await {
+            Ok(Some(Ok((npub, Some(name))))) => {
+                names.insert(npub, name);
+            }
+            Ok(Some(Ok((_, None)))) => {}
+            Ok(Some(Err(error))) => eprintln!("Vector mention profile lookup failed: {error}"),
+            Ok(None) => break,
+            Err(_) => {
+                eprintln!("Timed out resolving Vector mention profiles");
+                break;
+            }
+        }
+    }
+    render_mentions(message, &names)
 }
 
 async fn require_existing_membership<F, Fut>(
@@ -181,11 +278,14 @@ async fn main() -> Result<()> {
                             return;
                         }
                     }
-                    let sender = sender_label(&bot, msg.message.npub.as_deref()).await;
+                    let (sender, text) = tokio::join!(
+                        sender_label(&bot, msg.message.npub.as_deref()),
+                        render_message(&bot, &msg.message),
+                    );
                     Some(Event::Message {
                         channel_id: msg.chat_id.clone(),
                         sender,
-                        text: msg.text().to_owned(),
+                        text,
                     })
                 }
                 _ => None,
@@ -271,6 +371,26 @@ mod tests {
             "npub1example"
         );
         assert_eq!(format_sender("npub1example", None), "npub1example");
+    }
+
+    #[test]
+    fn mentions_include_resolved_names_without_changing_other_text() {
+        let alice = format!("npub1{}", "q".repeat(58));
+        let bob = format!("npub1{}", "p".repeat(58));
+        let message = Message {
+            content: format!(
+                "Hi @{alice}, @{bob}! @{alice}\n`@{alice}` https://example.org/@{alice} {alice} λ"
+            ),
+            ..Default::default()
+        };
+        let names = HashMap::from([(alice.clone(), "@Alice".to_owned())]);
+        assert_eq!(
+            render_mentions(&message, &names),
+            format!(
+                "Hi @Alice ({alice}), @{bob}! @Alice ({alice})\n`@{alice}` https://example.org/@{alice} {alice} λ"
+            )
+        );
+        assert_eq!(render_mentions(&message, &HashMap::new()), message.content);
     }
 
     #[tokio::test]
