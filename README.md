@@ -18,9 +18,10 @@ reconnection; the bridge does not implement Concord itself.
    bot's Nostr `nsec`, and the mappings and invite links described below. An
    existing configuration using `MATRIX_ROOM_ID` and `VECTOR_TARGET_NPUB`
    must be migrated; those settings configure a DM, not a Vector channel.
-3. Invite the Matrix bot to each mapped room. Give the Vector bot permission to
-   read and send messages in each mapped channel. For private channels, also
-   grant the bot access to the channel key.
+3. Invite the Matrix bot to each mapped room. Join the Vector bot account to
+   each mapped community using a Vector client, and give it permission to read
+   and send messages in each mapped channel. For private channels, also grant
+   the bot access to the channel key.
 4. Run `cargo run`. Cargo builds the Vector worker automatically and places it
    beside the bridge executable. The first build may take a while.
 
@@ -38,14 +39,28 @@ its `https://vectorapp.io/go#c/<community_id>/<channel_id>` path contains both
 appear only once, but multiple channels may belong to the same community.
 Mappings take effect on restart.
 
-`VECTOR_INVITE_LINKS` is a JSON array of **community invite links**, not channel
-links. The bot joins only mapped communities named by these links. Already
-joined communities remain in `VECTOR_DATA_DIR`, so links may be removed after
-joining. Invite links can grant access; keep them private.
+`VECTOR_INVITE_LINKS` is an optional JSON array of **community invite links**
+copied from Vector, not channel links or the community and channel IDs used in
+the mapping file. Each invite must be for a community listed in
+`bridge-mappings.json`. The bot previews each invite and checks its existing
+membership; it does not join communities automatically. If membership is not
+stored locally, it attempts to restore the account's communities. If membership
+still cannot be confirmed, startup fails instead of publishing a join event.
+An invalid invite or an invite for an unmapped community also prevents startup.
+An error mentioning "invite 1" refers to the first entry in the array.
+
+Replace the placeholder below with a real community invite; it is not itself
+a valid invite:
 
 ```env
 VECTOR_INVITE_LINKS='["https://vectorapp.io/invite/replace-me"]'
 ```
+
+For multiple communities, include one invite per community in the array, or
+use `VECTOR_INVITE_LINKS='[]'` or omit the variable. Joined communities are
+stored in `VECTOR_DATA_DIR`; keep that store between runs. The bot still needs
+access to each mapped channel, including its key for private channels. Invite
+links can grant access; keep them private.
 
 | Variable | Description |
 | --- | --- |
@@ -62,15 +77,30 @@ Use the community's configured relays; the previous `NOSTR_RELAYS` DM setting
 is not used by the Vector SDK. Do not delete either store between runs. Keep
 `.env`, both stores, mappings, and invite links private; the default paths are gitignored.
 
-The bridge writes main-process and Vector worker logs to `./data/bridge.log`.
-On startup, it retains the 10 previous generations as `bridge.log.1` through
-`bridge.log.10`.
+The bridge saves its Matrix login session in `.matrix-session.json` inside
+`MATRIX_STORE_PATH` and restores it on restart with the same encryption store.
+This file contains an access token: keep it private, and back it up together
+with the store. On Unix it is created with owner-only permissions. Use the same
+homeserver and username configuration when restoring it.
+
+Stores created before session persistence do not contain this session file and
+cannot automatically recover their original device session. If login fails with
+a device mismatch, keep the old store and configure a new, empty store; the new
+device may need verification and recovery of encryption keys. If a saved
+session is invalid or revoked, the bridge reports the error rather than silently
+creating a new device.
+
+The bridge writes main-process and Vector worker logs to the console (stderr)
+and `./data/bridge.log`. On startup, it retains the 10 previous generations as
+`bridge.log.1` through `bridge.log.10`.
 
 **Privacy:** bridging republishes messages to the other room's members. Both
 audiences must be authorized to see the messages, even when both sides use
 end-to-end encryption. The bridge only forwards new text messages and ignores
-its own messages to avoid loops. Delivery is best effort; failed sends are
-logged and are not retried.
+its own messages to avoid loops. Vector messages include the sender's profile
+name when available and always retain their npub when known. Profile names are
+not verified identities. Delivery is best effort; failed sends are logged and
+are not retried.
 
 ## Release
 

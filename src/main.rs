@@ -1,10 +1,19 @@
 mod protocol;
 
-use std::{collections::HashMap, env, fs, path::Path, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    env, fs,
+    io::{ErrorKind, Write},
+    path::Path,
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail};
 use matrix_sdk::{
     Client as MatrixClient, Room,
+    authentication::matrix::MatrixSession,
     config::SyncSettings,
     ruma::{
         OwnedRoomId,
@@ -15,16 +24,103 @@ use matrix_sdk::{
 };
 use nostr_sdk::prelude::{Keys, ToBech32};
 use protocol::{Command, Event, Mapping, PREFIX};
+use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::Command as ProcessCommand,
     sync::{mpsc, oneshot},
 };
 use tracing::{error, info, warn};
+use tracing_subscriber::fmt::writer::MakeWriterExt;
 
 struct Routes {
     to_vector: HashMap<OwnedRoomId, (String, String)>,
     to_matrix: HashMap<String, OwnedRoomId>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredMatrixSession {
+    homeserver: String,
+    username: String,
+    session: MatrixSession,
+}
+
+fn load_matrix_session(
+    path: &Path,
+    homeserver: &str,
+    username: &str,
+) -> Result<Option<MatrixSession>> {
+    let data = match fs::read(path) {
+        Ok(data) => data,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to read {}", path.display()));
+        }
+    };
+    let saved: StoredMatrixSession = serde_json::from_slice(&data)
+        .with_context(|| format!("invalid Matrix session file {}", path.display()))?;
+    if saved.homeserver != homeserver || saved.username != username {
+        bail!(
+            "Matrix session in {} belongs to a different configured homeserver or username; use the matching configuration and store",
+            path.display()
+        );
+    }
+    Ok(Some(saved.session))
+}
+
+fn save_matrix_session(path: &Path, session: &StoredMatrixSession) -> Result<()> {
+    let data = serde_json::to_vec(session).context("failed to serialize Matrix session")?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("failed to create Matrix session file {}", path.display()))?;
+    file.write_all(&data)
+        .and_then(|_| file.sync_all())
+        .with_context(|| format!("failed to save Matrix session file {}", path.display()))?;
+    Ok(())
+}
+
+async fn authenticate_matrix(
+    client: &MatrixClient,
+    session_path: &Path,
+    username: &str,
+    password: &str,
+) -> Result<()> {
+    let homeserver = client.homeserver().to_string();
+    if let Some(session) = load_matrix_session(session_path, &homeserver, username)? {
+        client
+            .restore_session(session)
+            .await
+            .context("failed to restore the saved Matrix session")?;
+        info!("Restored saved Matrix session");
+    } else {
+        client
+            .matrix_auth()
+            .login_username(username, password)
+            .initial_device_display_name("Matrix-Vector Bridge")
+            .await
+            .context("Matrix login failed; an existing store without a saved session may belong to a different device")?;
+        let session = client
+            .matrix_auth()
+            .session()
+            .context("Matrix login did not provide a session")?;
+        save_matrix_session(
+            session_path,
+            &StoredMatrixSession {
+                homeserver,
+                username: username.to_owned(),
+                session,
+            },
+        )?;
+        info!("Saved new Matrix session");
+    }
+    Ok(())
 }
 
 fn parse_routes(value: &str) -> Result<Routes> {
@@ -123,7 +219,7 @@ async fn main() -> std::process::ExitCode {
     let file_appender = tracing_appender::rolling::never("./data", "bridge.log");
     let (log_writer, _log_guard) = tracing_appender::non_blocking(file_appender);
     tracing_subscriber::fmt()
-        .with_writer(log_writer)
+        .with_writer(log_writer.and(std::io::stderr))
         .with_ansi(false)
         .init();
 
@@ -152,11 +248,13 @@ async fn run() -> Result<()> {
         .sqlite_store(&store_path, None)
         .build()
         .await?;
-    matrix_client
-        .matrix_auth()
-        .login_username(&username, &password)
-        .initial_device_display_name("Matrix-Vector Bridge")
-        .await?;
+    authenticate_matrix(
+        &matrix_client,
+        &Path::new(&store_path).join(".matrix-session.json"),
+        &username,
+        &password,
+    )
+    .await?;
     let own_matrix_id = matrix_client
         .user_id()
         .context("Failed to get Matrix user_id")?
@@ -286,6 +384,113 @@ async fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        path::PathBuf,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let path = env::temp_dir().join(format!(
+                "matrix-vector-bridge-test-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    fn test_session() -> MatrixSession {
+        serde_json::from_str(
+            r#"{"user_id":"@bridge:example.org","device_id":"TESTDEVICE","access_token":"test-token"}"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn matrix_session_round_trips_and_rejects_mismatched_configuration() {
+        let dir = TestDir::new();
+        let path = dir.0.join(".matrix-session.json");
+        let stored = StoredMatrixSession {
+            homeserver: "https://example.org/".into(),
+            username: "@bridge:example.org".into(),
+            session: test_session(),
+        };
+        assert!(
+            load_matrix_session(&path, &stored.homeserver, &stored.username)
+                .unwrap()
+                .is_none()
+        );
+        save_matrix_session(&path, &stored).unwrap();
+        assert!(
+            load_matrix_session(&path, &stored.homeserver, &stored.username)
+                .unwrap()
+                .unwrap()
+                == stored.session
+        );
+        assert!(load_matrix_session(&path, "https://other.example/", &stored.username).is_err());
+        assert!(load_matrix_session(&path, &stored.homeserver, "@other:example.org").is_err());
+        assert!(save_matrix_session(&path, &stored).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        fs::write(&path, b"not a session").unwrap();
+        assert!(load_matrix_session(&path, &stored.homeserver, &stored.username).is_err());
+    }
+
+    #[tokio::test]
+    async fn matrix_session_restores_with_the_same_encryption_store() {
+        let dir = TestDir::new();
+        let path = dir.0.join(".matrix-session.json");
+        let homeserver = "http://127.0.0.1:9/";
+        let username = "@bridge:example.org";
+        let client = MatrixClient::builder()
+            .homeserver_url(homeserver)
+            .sqlite_store(&dir.0, None)
+            .build()
+            .await
+            .unwrap();
+        client.restore_session(test_session()).await.unwrap();
+        save_matrix_session(
+            &path,
+            &StoredMatrixSession {
+                homeserver: homeserver.into(),
+                username: username.into(),
+                session: client.matrix_auth().session().unwrap(),
+            },
+        )
+        .unwrap();
+        drop(client);
+
+        let client = MatrixClient::builder()
+            .homeserver_url(homeserver)
+            .sqlite_store(&dir.0, None)
+            .build()
+            .await
+            .unwrap();
+        authenticate_matrix(&client, &path, username, "unused-password")
+            .await
+            .unwrap();
+        assert_eq!(client.device_id().unwrap().as_str(), "TESTDEVICE");
+        assert_eq!(client.user_id().unwrap().as_str(), username);
+    }
 
     fn mapping(room: &str, community: char, channel: char) -> String {
         format!(

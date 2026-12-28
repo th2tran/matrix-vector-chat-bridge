@@ -7,3 +7,5 @@
 /data/vector_store
 /data/bridge.log*
 /bridge-mappings.json
+.matrix-session.json
+/.idea/
