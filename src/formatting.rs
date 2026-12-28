@@ -9,7 +9,7 @@ use matrix_sdk::ruma::{
 };
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd, html};
 
-use crate::mentions::UserMappings;
+use crate::{mentions::MatrixUserMappings, protocol::UserMention};
 
 pub fn matrix_to_markdown(body: &str, formatted: Option<&FormattedBody>, is_reply: bool) -> String {
     let Some(formatted) = formatted.filter(|body| body.format == MessageFormat::Html) else {
@@ -72,107 +72,159 @@ fn markdown_options() -> Options {
     Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES
 }
 
-fn matrix_user_id(
-    handle: &str,
-    associated_npub: Option<&str>,
-    server_name: &str,
-    mappings: &UserMappings,
-) -> Option<String> {
-    let mapped_user = match associated_npub {
-        Some(npub) => mappings.matrix_user_for_npub(npub)?,
-        None if handle.starts_with("npub1") => mappings.matrix_user_for_npub(handle)?,
-        None => {
-            return UserId::parse(format!("@{handle}:{server_name}"))
-                .ok()
-                .map(|id| id.to_string());
+fn matrix_user_url(user_id: &str) -> String {
+    let mut url = String::from("https://matrix.to/#/");
+    for byte in user_id.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'@' | b':' | b'-' | b'.' | b'_' | b'~') {
+            url.push(char::from(byte));
+        } else {
+            use std::fmt::Write;
+            write!(url, "%{byte:02X}").expect("writing to a String cannot fail");
         }
-    };
-    let user_id = if mapped_user.contains(':') {
-        mapped_user.to_owned()
-    } else {
-        format!("{mapped_user}:{server_name}")
-    };
-    UserId::parse(&user_id).ok().map(|id| id.to_string())
+    }
+    url
 }
 
-fn associated_npub(text: &str, end: usize) -> Option<&str> {
-    let suffix = text.get(end..)?.strip_prefix(" (")?;
-    let close = suffix.find(')')?;
-    let npub = &suffix[..close];
-    npub.starts_with("npub1").then_some(npub)
-}
-
-fn link_user_handles_in_text(
+fn link_user_mentions(
     markdown: &str,
-    range: std::ops::Range<usize>,
+    mentions: &[UserMention],
+    mappings: &MatrixUserMappings,
     server_name: &str,
-    mappings: &UserMappings,
-) -> Vec<(std::ops::Range<usize>, String)> {
-    let text = &markdown[range.clone()];
+) -> String {
+    let protected: Vec<_> = Parser::new_ext(markdown, markdown_options())
+        .into_offset_iter()
+        .filter_map(|(event, range)| match event {
+            Event::Start(Tag::Link { .. } | Tag::Image { .. } | Tag::CodeBlock(_))
+            | Event::Code(_)
+            | Event::Html(_)
+            | Event::InlineHtml(_) => Some(range),
+            _ => None,
+        })
+        .collect();
     let mut replacements = Vec::new();
+    let mut ordered: Vec<_> = mentions.iter().collect();
+    ordered.sort_by_key(|mention| mention.start);
     let mut cursor = 0;
-    for (offset, ch) in text.char_indices() {
-        if ch != '@' || offset < cursor {
-            continue;
-        }
-        let at = range.start + offset;
-        if markdown[..at].chars().next_back().is_some_and(|previous| {
-            previous.is_alphanumeric()
-                || matches!(
-                    previous,
-                    '@' | '/' | '=' | '?' | '&' | '#' | '%' | '.' | '-' | '_' | '\\'
-                )
-        }) || markdown[..at].ends_with('\\')
-        {
-            continue;
-        }
-
-        let handle_start = offset + 1;
-        let handle_end = text[handle_start..]
-            .char_indices()
-            .find_map(|(relative, character)| {
-                (!character.is_ascii_alphanumeric() && !matches!(character, '_' | '.' | '-' | '='))
-                    .then_some(handle_start + relative)
-            })
-            .unwrap_or(text.len());
-        if handle_end == handle_start
-            || text[handle_end..]
-                .chars()
-                .next()
-                .is_some_and(|next| matches!(next, ':' | '@' | '/'))
-        {
-            continue;
-        }
-
-        let handle = &text[handle_start..handle_end];
-        let npub = associated_npub(text, handle_end);
-        let Some(user_id) = matrix_user_id(handle, npub, server_name, mappings) else {
+    for mention in ordered {
+        let Some(label) = markdown.get(mention.start..mention.end) else {
+            tracing::warn!("Ignoring Vector mention with invalid text range");
             continue;
         };
-        let label = &text[offset..handle_end];
-        let link = format!("[{label}](https://matrix.to/#/{user_id})");
-        replacements.push((at..range.start + handle_end, link));
-        cursor = handle_end;
+        if mention.start < cursor || !label.starts_with('@') || label.len() < 2 {
+            tracing::warn!("Ignoring invalid or overlapping Vector mention");
+            continue;
+        }
+        cursor = mention.end;
+        let Some(user_id) = mappings.for_npub(&mention.npub) else {
+            continue;
+        };
+        if protected
+            .iter()
+            .any(|range| mention.start < range.end && range.start < mention.end)
+        {
+            continue;
+        }
+        let mut escaped_label = String::new();
+        for ch in label.chars() {
+            if ch.is_ascii_punctuation() {
+                escaped_label.push('\\');
+            }
+            escaped_label.push(ch);
+        }
+        replacements.push((
+            mention.start..mention.end,
+            format!("[{escaped_label}]({})", matrix_user_url(user_id)),
+        ));
     }
-    replacements
-}
 
-fn link_user_handles(markdown: &str, server_name: &str, mappings: &UserMappings) -> String {
-    let mut replacements = Vec::new();
-    let mut protected = 0usize;
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut depth = 0;
     for (event, range) in Parser::new_ext(markdown, markdown_options()).into_offset_iter() {
         match event {
-            Event::Start(Tag::Link { .. } | Tag::Image { .. } | Tag::CodeBlock(_)) => {
-                protected += 1
+            Event::Start(Tag::Link { .. } | Tag::Image { .. } | Tag::CodeBlock(_)) => depth += 1,
+            Event::End(TagEnd::Link | TagEnd::Image | TagEnd::CodeBlock) => depth -= 1,
+            Event::Text(_) if depth == 0 => {
+                if let Some(last) = ranges.last_mut().filter(|last| {
+                    last.end == range.start
+                        || (last.end < range.start && &markdown[last.end..range.start] == "\\")
+                }) {
+                    last.end = range.end;
+                } else {
+                    ranges.push(range);
+                }
             }
-            Event::End(TagEnd::Link | TagEnd::Image | TagEnd::CodeBlock) => protected -= 1,
-            Event::Text(_) if protected == 0 => replacements.extend(link_user_handles_in_text(
-                markdown,
-                range,
-                server_name,
-                mappings,
-            )),
             _ => {}
+        }
+    }
+    for range in ranges {
+        let text = &markdown[range.clone()];
+        for (offset, ch) in text.char_indices() {
+            if ch != '@' {
+                continue;
+            }
+            let start = range.start + offset;
+            if markdown[..start].chars().next_back().is_some_and(|c| {
+                c.is_alphanumeric()
+                    || matches!(
+                        c,
+                        '@' | '/' | '=' | '?' | '&' | '#' | '%' | '.' | '-' | '_' | '\\'
+                    )
+            }) {
+                continue;
+            }
+            let mut handle = String::new();
+            let mut consumed = 1;
+            while let Some(c) = text[offset + consumed..].chars().next() {
+                if c == '\\' {
+                    if let Some(next) = text[offset + consumed + 1..].chars().next() {
+                        if matches!(next, '_' | '.' | '-' | '=') {
+                            handle.push(next);
+                            consumed += 1 + next.len_utf8();
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '=') {
+                    handle.push(c);
+                    consumed += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            while handle.ends_with('.') {
+                handle.pop();
+                consumed -= 1;
+                if text[..offset + consumed].ends_with('\\') {
+                    consumed -= 1;
+                }
+            }
+            let end = start + consumed;
+            if handle.is_empty()
+                || text[offset + consumed..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric() || matches!(c, ':' | '@' | '/'))
+                || mentions
+                    .iter()
+                    .any(|mention| start < mention.end && mention.start < end)
+                || protected
+                    .iter()
+                    .any(|range| start < range.end && range.start < end)
+            {
+                continue;
+            }
+            let Ok(user_id) = UserId::parse(format!("@{handle}:{server_name}")) else {
+                continue;
+            };
+            replacements.push((
+                start..end,
+                format!(
+                    "[{}]({})",
+                    &markdown[start..end],
+                    matrix_user_url(user_id.as_str())
+                ),
+            ));
         }
     }
     replacements.sort_by_key(|(range, _)| range.start);
@@ -192,10 +244,12 @@ fn link_user_handles(markdown: &str, server_name: &str, mappings: &UserMappings)
 
 pub fn vector_to_html(
     sender: &str,
+    sender_user_id: Option<&str>,
     text: &str,
+    mentions: &[UserMention],
     quote: Option<&str>,
+    mappings: &MatrixUserMappings,
     server_name: &str,
-    mappings: &UserMappings,
 ) -> String {
     let mut result = String::new();
     if let Some(quote) = quote {
@@ -203,21 +257,28 @@ pub fn vector_to_html(
         result.push_str(&escape_text(quote).replace('\n', "<br>"));
         result.push_str("</blockquote>\n");
     }
-    let label = if text.is_empty() {
-        format!("[{sender}]")
+    let mut label = if let Some(user_id) = sender_user_id {
+        format!(
+            "<a href=\"{}\">{}</a>",
+            matrix_user_url(user_id),
+            escape_text(sender)
+        )
     } else {
-        format!("[{sender}]:")
+        escape_text(sender)
     };
-    let linked_text = link_user_handles(text, server_name, mappings);
+    if !text.is_empty() {
+        label.push(':');
+    }
+    let linked_text = link_user_mentions(text, mentions, mappings, server_name);
     let rendered = markdown_to_html(&linked_text);
     if let Some(rest) = rendered.strip_prefix("<p>") {
         result.push_str("<p>");
-        result.push_str(&escape_text(&label));
+        result.push_str(&label);
         result.push(' ');
         result.push_str(rest);
     } else {
         result.push_str("<p>");
-        result.push_str(&escape_text(&label));
+        result.push_str(&label);
         result.push_str("</p>\n");
         result.push_str(&rendered);
     }
@@ -227,16 +288,17 @@ pub fn vector_to_html(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nostr_sdk::prelude::{Keys, ToBech32};
 
     #[test]
     fn renders_vector_markdown_and_escapes_sender_and_html() {
         let html = vector_to_html(
             "<alice>",
-            "# Heading\n\n**bold** and `code`\nnext\n\n- item",
             None,
+            "# Heading\n\n**bold** and `code`\nnext\n\n- item",
+            &[],
+            None,
+            &MatrixUserMappings::default(),
             "example.org",
-            &UserMappings::default(),
         );
         assert!(html.contains("&lt;alice&gt;"));
         assert!(html.contains("<h1>Heading</h1>"));
@@ -248,13 +310,29 @@ mod tests {
     }
 
     #[test]
-    fn links_bare_handles_and_preserves_handles_in_code_and_links() {
+    fn escapes_linked_sender_and_encodes_matrix_user_id() {
+        let html = vector_to_html(
+            "@<Alice & Bob>",
+            Some("@alice&bob:example.org"),
+            "",
+            &[],
+            None,
+            &MatrixUserMappings::default(),
+            "example.org",
+        );
+        assert!(html.contains(r#"<a href="https://matrix.to/#/@alice%26bob:example.org">@&lt;Alice &amp; Bob&gt;</a>"#), "{html}");
+    }
+
+    #[test]
+    fn links_plain_handles_and_preserves_code_and_links() {
         let html = vector_to_html(
             "alice",
-            "Hi @medworthy, email me@example.org, `@codeuser` and [@linked](https://example.org)",
             None,
+            "Hi @medworthy, @Roger_Hanson! @Mero.xdc. @medworthy:example.org email me@example.org \\@medworthy `@medworthy` [@medworthy](https://example.org)",
+            &[],
+            None,
+            &MatrixUserMappings::default(),
             "example.org",
-            &UserMappings::default(),
         );
         assert!(
             html.contains(
@@ -262,34 +340,117 @@ mod tests {
             ),
             "{html}"
         );
-        assert!(html.contains("me@example.org"), "{html}");
-        assert!(html.contains("<code>@codeuser</code>"), "{html}");
         assert!(
-            html.contains(r#"<a href="https://example.org">@linked</a>"#),
+            html.contains(
+                r#"<a href="https://matrix.to/#/@Roger_Hanson:example.org">@Roger_Hanson</a>!"#
+            ),
             "{html}"
         );
-        assert_eq!(html.matches("matrix.to").count(), 1);
+        assert!(
+            html.contains(r#"<a href="https://matrix.to/#/@Mero.xdc:example.org">@Mero.xdc</a>."#),
+            "{html}"
+        );
+        assert!(html.contains("@medworthy:example.org"), "{html}");
+        assert!(html.contains("me@example.org"), "{html}");
+        assert!(html.contains("<code>@medworthy</code>"), "{html}");
+        assert!(
+            html.contains(r#"<a href="https://example.org">@medworthy</a>"#),
+            "{html}"
+        );
+        assert_eq!(html.matches("matrix.to").count(), 3);
     }
 
     #[test]
-    fn links_npub_mentions_to_their_mapped_matrix_user() {
-        let npub = Keys::generate().public_key().to_bech32().unwrap();
-        let mappings = UserMappings::parse(
-            &serde_json::json!({ "@medworthy:elsewhere.org": npub }).to_string(),
+    fn npub_mentions_use_mappings_and_leave_unmapped_mentions_unlinked() {
+        let npub = "npub1cpfcgp5pegcre5q9gxxl2am34yznvxz74n2ucqmlefnxta5mwdvsgqkxg8";
+        let mappings = MatrixUserMappings::parse(
+            &serde_json::json!({ npub: "@roger:elsewhere.org" }).to_string(),
         )
         .unwrap();
+        let text = "@Roger Hanson (InfamousOG1973) and @Other Person and @plain";
+        let mentions = [
+            UserMention {
+                start: 0,
+                end: "@Roger Hanson (InfamousOG1973)".len(),
+                npub: npub.into(),
+            },
+            UserMention {
+                start: text.find("@Other").unwrap(),
+                end: text.find(" and @plain").unwrap(),
+                npub: "npub1unmapped".into(),
+            },
+        ];
         let html = vector_to_html(
             "alice",
-            &format!("@medworthy ({npub})"),
             None,
-            "example.org",
+            text,
+            &mentions,
+            None,
             &mappings,
+            "example.org",
         );
+        assert!(html.contains(r#"<a href="https://matrix.to/#/@roger:elsewhere.org">@Roger Hanson (InfamousOG1973)</a>"#), "{html}");
+        assert!(html.contains("@Other Person"), "{html}");
         assert!(
-            html.contains("https://matrix.to/#/@medworthy:elsewhere.org"),
+            html.contains(r#"<a href="https://matrix.to/#/@plain:example.org">@plain</a>"#),
             "{html}"
         );
-        assert!(html.contains("@medworthy</a> (npub1"), "{html}");
+    }
+
+    #[test]
+    fn npub_mention_ranges_do_not_link_code_or_existing_links() {
+        let npub = "npub1cpfcgp5pegcre5q9gxxl2am34yznvxz74n2ucqmlefnxta5mwdvsgqkxg8";
+        let mappings = MatrixUserMappings::parse(
+            &serde_json::json!({ npub: "@roger:elsewhere.org" }).to_string(),
+        )
+        .unwrap();
+        let text = "`@Roger` [@Roger](https://example.org) @Roger";
+        let mentions: Vec<_> = text
+            .match_indices("@Roger")
+            .map(|(start, label)| UserMention {
+                start,
+                end: start + label.len(),
+                npub: npub.into(),
+            })
+            .collect();
+        let html = vector_to_html(
+            "sender",
+            None,
+            text,
+            &mentions,
+            None,
+            &mappings,
+            "example.org",
+        );
+        assert!(html.contains("<code>@Roger</code>"), "{html}");
+        assert!(
+            html.contains(r#"<a href="https://example.org">@Roger</a>"#),
+            "{html}"
+        );
+        assert_eq!(html.matches("matrix.to").count(), 1, "{html}");
+    }
+
+    #[test]
+    fn plain_handles_support_escaped_underscores_and_trailing_punctuation() {
+        let html = vector_to_html(
+            "sender",
+            None,
+            "@alice\\_name @alice.name @alice.",
+            &[],
+            None,
+            &MatrixUserMappings::default(),
+            "example.org",
+        );
+        assert!(
+            html.contains(
+                r#"<a href="https://matrix.to/#/@alice_name:example.org">@alice_name</a>"#
+            ),
+            "{html}"
+        );
+        assert!(
+            html.contains(r#"<a href="https://matrix.to/#/@alice:example.org">@alice</a>."#),
+            "{html}"
+        );
     }
 
     #[test]

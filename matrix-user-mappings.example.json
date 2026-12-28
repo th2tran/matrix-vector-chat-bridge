@@ -1,0 +1,4 @@
+{
+  "npub1replace-with-alices-public-key": "@alice:example.org",
+  "npub1replace-with-bobs-public-key": "@bob:other.example.org"
+}

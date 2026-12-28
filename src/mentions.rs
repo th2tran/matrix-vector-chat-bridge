@@ -8,6 +8,50 @@ use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 #[derive(Default)]
 pub struct UserMappings(HashMap<String, String>);
 
+#[derive(Default)]
+pub struct MatrixUserMappings(HashMap<String, String>);
+
+pub struct VectorSender {
+    pub label: String,
+    pub matrix_user_id: Option<String>,
+}
+
+impl MatrixUserMappings {
+    pub fn load(path: &Path) -> Result<Self> {
+        let json = match fs::read_to_string(path) {
+            Ok(json) => json,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                tracing::info!(
+                    "No Matrix user mapping file at {}; Vector mentions remain plain text",
+                    path.display()
+                );
+                return Ok(Self::default());
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("failed to read {}", path.display()));
+            }
+        };
+        Self::parse(&json)
+            .with_context(|| format!("invalid Matrix user mapping file {}", path.display()))
+    }
+
+    pub(crate) fn parse(json: &str) -> Result<Self> {
+        let mappings: HashMap<String, String> = serde_json::from_str(json)?;
+        for (key, user_id) in &mappings {
+            if !key.starts_with("npub1") {
+                bail!("Matrix mapping key must be a Nostr npub: {key:?}");
+            }
+            PublicKey::parse(key).with_context(|| format!("invalid npub {key:?}"))?;
+            UserId::parse(user_id).with_context(|| format!("invalid Matrix user ID for {key}"))?;
+        }
+        Ok(Self(mappings))
+    }
+
+    pub(crate) fn for_npub(&self, npub: &str) -> Option<&str> {
+        self.0.get(npub).map(String::as_str)
+    }
+}
+
 impl UserMappings {
     pub fn load(path: &Path) -> Result<Self> {
         let json = match fs::read_to_string(path) {
@@ -59,19 +103,41 @@ impl UserMappings {
             .map(String::as_str)
     }
 
-    pub(crate) fn matrix_user_for_npub(&self, npub: &str) -> Option<&str> {
-        let mut full_ids = self.0.iter().filter_map(|(user, mapped_npub)| {
-            (mapped_npub == npub && user.contains(':')).then_some(user.as_str())
-        });
-        if let Some(user) = full_ids.next() {
-            return full_ids.next().is_none().then_some(user);
+    pub(crate) fn vector_sender(
+        &self,
+        sender: &str,
+        matrix_mappings: &MatrixUserMappings,
+    ) -> VectorSender {
+        let named = sender
+            .strip_suffix(')')
+            .and_then(|value| value.rsplit_once(" ("));
+        let (name, npub) = named.unwrap_or(("", sender));
+        if npub.starts_with("npub1") {
+            let name = name.trim_start_matches('@');
+            if let Ok(key) = PublicKey::parse(npub) {
+                let Ok(npub) = key.to_bech32();
+                if let Some(user_id) = matrix_mappings.for_npub(&npub) {
+                    return VectorSender {
+                        label: if name.is_empty() {
+                            user_id.to_owned()
+                        } else {
+                            format!("@{name}")
+                        },
+                        matrix_user_id: Some(user_id.to_owned()),
+                    };
+                }
+                if !name.is_empty() && !self.0.values().any(|mapped| mapped == &npub) {
+                    return VectorSender {
+                        label: format!("@{name}"),
+                        matrix_user_id: None,
+                    };
+                }
+            }
         }
-
-        let mut localparts = self.0.iter().filter_map(|(user, mapped_npub)| {
-            (mapped_npub == npub && !user.contains(':')).then_some(user.as_str())
-        });
-        let user = localparts.next()?;
-        localparts.next().is_none().then_some(user)
+        VectorSender {
+            label: format!("[{sender}]"),
+            matrix_user_id: None,
+        }
     }
 
     fn replace_text(&self, text: &str) -> String {
@@ -209,6 +275,69 @@ impl UserMappings {
 mod tests {
     use super::*;
     use nostr_sdk::prelude::Keys;
+
+    #[test]
+    fn formats_sender_with_unmapped_npub_as_display_name() {
+        let npub = "npub10unfk7ljxnkqqtc5rklgrf5732crycv3lzmjza96da4aha00532qjtscra";
+        let sender = format!("Thanh-Hai Tran ({npub})");
+        let empty = UserMappings::default();
+        let no_matrix = MatrixUserMappings::default();
+        assert_eq!(
+            empty.vector_sender(&sender, &no_matrix).label,
+            "@Thanh-Hai Tran"
+        );
+        assert_eq!(
+            empty.vector_sender(&format!("@{sender}"), &no_matrix).label,
+            "@Thanh-Hai Tran"
+        );
+        let mappings =
+            UserMappings::parse(&serde_json::json!({"@th2tran": npub}).to_string()).unwrap();
+        assert_eq!(
+            mappings.vector_sender(&sender, &no_matrix).label,
+            format!("[{sender}]")
+        );
+        assert_eq!(
+            empty.vector_sender(npub, &no_matrix).label,
+            format!("[{npub}]")
+        );
+        assert_eq!(
+            empty
+                .vector_sender("Alice (npub1invalid)", &no_matrix)
+                .label,
+            "[Alice (npub1invalid)]"
+        );
+        assert_eq!(empty.vector_sender("Vector", &no_matrix).label, "[Vector]");
+
+        let matrix = MatrixUserMappings::parse(
+            &serde_json::json!({ npub: "@alice:example.org" }).to_string(),
+        )
+        .unwrap();
+        let linked = mappings.vector_sender(&sender, &matrix);
+        assert_eq!(linked.label, "@Thanh-Hai Tran");
+        assert_eq!(linked.matrix_user_id.as_deref(), Some("@alice:example.org"));
+        let no_name = empty.vector_sender(npub, &matrix);
+        assert_eq!(no_name.label, "@alice:example.org");
+        assert_eq!(
+            no_name.matrix_user_id.as_deref(),
+            Some("@alice:example.org")
+        );
+    }
+
+    #[test]
+    fn validates_matrix_mappings_and_handles_missing_file() {
+        assert!(MatrixUserMappings::parse(r#"{"@Alice":"@alice:example.org"}"#).is_err());
+        assert!(MatrixUserMappings::parse(r#"{"Alice":"@alice:example.org"}"#).is_err());
+        assert!(MatrixUserMappings::parse(r#"{"@":"@alice:example.org"}"#).is_err());
+        assert!(MatrixUserMappings::parse(r#"{"@Alice":"alice"}"#).is_err());
+        assert!(MatrixUserMappings::parse(r#"{"@Alice":42}"#).is_err());
+        assert!(MatrixUserMappings::parse(r#"{"npub1invalid":"@alice:example.org"}"#).is_err());
+        assert!(
+            MatrixUserMappings::load(Path::new("/nonexistent-matrix-user-mappings-test.json"))
+                .unwrap()
+                .0
+                .is_empty()
+        );
+    }
 
     #[test]
     fn converts_mentions_and_matrix_links_without_touching_code_or_other_links() {

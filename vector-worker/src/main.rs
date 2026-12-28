@@ -76,7 +76,10 @@ fn mention_spans(message: &Message) -> Vec<(usize, &str)> {
         .collect()
 }
 
-fn render_mentions(message: &Message, names: &HashMap<String, String>) -> String {
+fn render_mentions(
+    message: &Message,
+    names: &HashMap<String, String>,
+) -> (String, Vec<protocol::UserMention>) {
     let text = &message.content;
     let custom = message
         .emoji_tags
@@ -84,27 +87,41 @@ fn render_mentions(message: &Message, names: &HashMap<String, String>) -> String
         .map(|tag| tag.shortcode.clone())
         .collect();
     let mut rendered = String::new();
+    let mut mentions = Vec::new();
     let mut cursor = 0;
     for (at, npub) in mention_spans(message) {
-        if let Some(name) = names.get(npub) {
-            let name = name.trim_start_matches('@');
-            if name.is_empty() {
-                continue;
-            }
-            rendered.push_str(&emoji::convert_shortcodes(&text[cursor..at], &custom));
-            rendered.push('@');
+        rendered.push_str(&emoji::convert_shortcodes(&text[cursor..at], &custom));
+        let start = rendered.len();
+        rendered.push('@');
+        let name = names
+            .get(npub)
+            .map(|name| name.trim_start_matches('@'))
+            .filter(|name| !name.is_empty());
+        if let Some(name) = name {
             rendered.push_str(name);
+        } else {
+            rendered.push_str(npub);
+        }
+        mentions.push(protocol::UserMention {
+            start,
+            end: rendered.len(),
+            npub: npub.to_owned(),
+        });
+        if name.is_some() {
             rendered.push_str(" (");
             rendered.push_str(npub);
             rendered.push(')');
-            cursor = at + 1 + npub.len();
         }
+        cursor = at + 1 + npub.len();
     }
     rendered.push_str(&emoji::convert_shortcodes(&text[cursor..], &custom));
-    rendered
+    (rendered, mentions)
 }
 
-async fn render_message(bot: &VectorBot, message: &Message) -> String {
+async fn render_message(
+    bot: &VectorBot,
+    message: &Message,
+) -> (String, Vec<protocol::UserMention>) {
     let mut tasks = JoinSet::new();
     let mut seen = HashSet::new();
     let limit = Arc::new(Semaphore::new(8));
@@ -394,7 +411,7 @@ async fn main() -> Result<()> {
                             return;
                         }
                     }
-                    let (sender, text) = tokio::join!(
+                    let (sender, (text, mentions)) = tokio::join!(
                         sender_label(&bot, msg.message.npub.as_deref()),
                         render_message(&bot, &msg.message),
                     );
@@ -429,6 +446,7 @@ async fn main() -> Result<()> {
                             reply_quote,
                             sender,
                             text,
+                            mentions,
                             attachment: None,
                             part: 0,
                             part_count: 1,
@@ -476,6 +494,7 @@ async fn main() -> Result<()> {
                                 reply_quote: reply_quote.clone(),
                                 sender: sender.clone(),
                                 text: if part == 0 { text.clone() } else { String::new() },
+                                mentions: if part == 0 { mentions.clone() } else { Vec::new() },
                                 attachment: Some(Attachment { name, mime_type, data }),
                                 part,
                                 part_count: msg.message.attachments.len(),
@@ -519,7 +538,7 @@ async fn main() -> Result<()> {
                     {
                         None
                     } else {
-                        let (sender, text) = tokio::join!(
+                        let (sender, (text, mentions)) = tokio::join!(
                             sender_label(&bot, message.npub.as_deref()),
                             render_message(&bot, &message),
                         );
@@ -528,6 +547,7 @@ async fn main() -> Result<()> {
                             vector_event_id: message.id,
                             sender,
                             text,
+                            mentions,
                             edited_at: at,
                         })
                     }
@@ -818,13 +838,23 @@ mod tests {
             ..Default::default()
         };
         let names = HashMap::from([(alice.clone(), "@Alice".to_owned())]);
+        let (rendered, mentions) = render_mentions(&message, &names);
         assert_eq!(
-            render_mentions(&message, &names),
+            rendered,
             format!(
                 "Hi @Alice ({alice}), @{bob}! @Alice ({alice})\n`@{alice}` https://example.org/@{alice} {alice} λ"
             )
         );
-        assert_eq!(render_mentions(&message, &HashMap::new()), message.content);
+        assert_eq!(&rendered[mentions[0].start..mentions[0].end], "@Alice");
+        assert_eq!(mentions[0].npub, alice);
+        assert_eq!(
+            &rendered[mentions[1].start..mentions[1].end],
+            format!("@{bob}")
+        );
+        assert_eq!(
+            render_mentions(&message, &HashMap::new()).0,
+            message.content
+        );
     }
 
     #[test]
@@ -840,9 +870,26 @@ mod tests {
         };
         let names = HashMap::from([(alice.clone(), ":rocket: Alice".to_owned())]);
         assert_eq!(
-            render_mentions(&message, &names),
+            render_mentions(&message, &names).0,
             format!("@:rocket: Alice ({alice}) :fire: 🚀 `:rocket:`")
         );
+    }
+
+    #[test]
+    fn mention_offsets_follow_emoji_and_unicode_profile_names() {
+        let npub = format!("npub1{}", "q".repeat(58));
+        let message = Message {
+            content: format!(":rocket: @{npub}"),
+            ..Default::default()
+        };
+        let names = HashMap::from([(npub.clone(), "Élodie (Example)".to_owned())]);
+        let (text, mentions) = render_mentions(&message, &names);
+        assert_eq!(
+            &text[mentions[0].start..mentions[0].end],
+            "@Élodie (Example)"
+        );
+        assert_eq!(mentions[0].npub, npub);
+        assert!(text.starts_with("🚀 "));
     }
 
     #[tokio::test]

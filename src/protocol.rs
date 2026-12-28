@@ -58,6 +58,13 @@ pub struct Attachment {
     pub data: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserMention {
+    pub start: usize,
+    pub end: usize,
+    pub npub: String,
+}
+
 impl Attachment {
     pub fn decode(&self, max_bytes: usize) -> anyhow::Result<Vec<u8>> {
         let encoded = self
@@ -137,6 +144,8 @@ pub enum Event {
         reply_quote: Option<String>,
         sender: String,
         text: String,
+        #[serde(default)]
+        mentions: Vec<UserMention>,
         attachment: Option<Attachment>,
         part: usize,
         part_count: usize,
@@ -146,6 +155,8 @@ pub enum Event {
         vector_event_id: String,
         sender: String,
         text: String,
+        #[serde(default)]
+        mentions: Vec<UserMention>,
         edited_at: u64,
     },
     Delete {
@@ -207,6 +218,7 @@ mod tests {
             vector_event_id: "vector-original".into(),
             sender: "alice (npub1example)".into(),
             text: "edited".into(),
+            mentions: vec![],
             edited_at: 1234,
         };
         let json = serde_json::to_string(&event).unwrap();
@@ -410,7 +422,12 @@ mod tests {
             reply_to: Some("vector-parent".into()),
             reply_quote: Some("parent text".into()),
             sender: "alice".into(),
-            text: "reply".into(),
+            text: "reply @roger".into(),
+            mentions: vec![UserMention {
+                start: 6,
+                end: 12,
+                npub: "npub1example".into(),
+            }],
             attachment: None,
             part: 0,
             part_count: 1,
@@ -421,11 +438,15 @@ mod tests {
                 vector_event_id,
                 reply_to,
                 reply_quote,
+                mentions,
                 ..
             } => {
                 assert_eq!(vector_event_id, "vector-reply");
                 assert_eq!(reply_to.as_deref(), Some("vector-parent"));
                 assert_eq!(reply_quote.as_deref(), Some("parent text"));
+                assert_eq!(mentions[0].start, 6);
+                assert_eq!(mentions[0].end, 12);
+                assert_eq!(mentions[0].npub, "npub1example");
             }
             _ => panic!("expected Vector message"),
         }

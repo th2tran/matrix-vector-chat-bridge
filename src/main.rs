@@ -484,14 +484,15 @@ async fn matrix_quote(room: &Room, event_id: &EventId) -> Option<String> {
 async fn forward_vector_message(
     client: MatrixClient,
     origins: Arc<BridgeOrigins>,
-    user_mappings: Arc<mentions::UserMappings>,
+    user_mappings: Arc<mentions::MatrixUserMappings>,
     room_id: OwnedRoomId,
     channel_id: String,
     vector_event_id: String,
     reply_to: Option<String>,
     reply_quote: Option<String>,
-    sender: String,
+    sender: mentions::VectorSender,
     text: String,
+    mentions: Vec<protocol::UserMention>,
     attachment: Option<Attachment>,
     part: usize,
     max_attachment_size: usize,
@@ -506,12 +507,11 @@ async fn forward_vector_message(
     let server_name = client
         .user_id()
         .context("Matrix client is not authenticated")?
-        .server_name()
-        .to_string();
+        .server_name();
     let mut body = if text.is_empty() {
-        format!("[{sender}]")
+        sender.label.clone()
     } else {
-        format!("[{sender}]: {text}")
+        format!("{}: {text}", sender.label)
     };
     let mut fallback_quote = None;
     let target: Option<OwnedEventId> = if let Some(parent) = reply_to {
@@ -541,11 +541,13 @@ async fn forward_vector_message(
         None
     };
     let html = formatting::vector_to_html(
-        &sender,
+        &sender.label,
+        sender.matrix_user_id.as_deref(),
         &text,
+        &mentions,
         fallback_quote.as_deref(),
-        &server_name,
         &user_mappings,
+        server_name.as_str(),
     );
     if origins
         .linked_part(room_id.as_str(), &channel_id, &vector_event_id, part)?
@@ -656,12 +658,13 @@ async fn forward_vector_message(
 async fn forward_vector_edit(
     client: MatrixClient,
     origins: Arc<BridgeOrigins>,
-    user_mappings: Arc<mentions::UserMappings>,
+    user_mappings: Arc<mentions::MatrixUserMappings>,
     room_id: OwnedRoomId,
     channel_id: String,
     vector_event_id: String,
-    sender: String,
+    sender: mentions::VectorSender,
     text: String,
+    mentions: Vec<protocol::UserMention>,
 ) -> Result<()> {
     if vector_event_id.is_empty() {
         bail!("Vector edit has no event ID");
@@ -673,8 +676,7 @@ async fn forward_vector_edit(
     let server_name = client
         .user_id()
         .context("Matrix client is not authenticated")?
-        .server_name()
-        .to_string();
+        .server_name();
     let target = wait_for_link(
         || origins.linked_matrix(room_id.as_str(), &channel_id, &vector_event_id),
         REPLY_LINK_WAIT,
@@ -691,11 +693,19 @@ async fn forward_vector_edit(
         .try_into()
         .context("invalid Matrix edit target")?;
     let body = if text.is_empty() {
-        format!("[{sender}]")
+        sender.label.clone()
     } else {
-        format!("[{sender}]: {text}")
+        format!("{}: {text}", sender.label)
     };
-    let html = formatting::vector_to_html(&sender, &text, None, &server_name, &user_mappings);
+    let html = formatting::vector_to_html(
+        &sender.label,
+        sender.matrix_user_id.as_deref(),
+        &text,
+        &mentions,
+        None,
+        &user_mappings,
+        server_name.as_str(),
+    );
 
     let media_caption = EditedContent::MediaCaption {
         caption: Some(body.clone()),
@@ -944,6 +954,9 @@ async fn run() -> Result<()> {
     let user_mappings = Arc::new(mentions::UserMappings::load(Path::new(
         "./nostr-user-mappings.json",
     ))?);
+    let matrix_user_mappings = Arc::new(mentions::MatrixUserMappings::load(Path::new(
+        "./matrix-user-mappings.json",
+    ))?);
     let routes = Arc::new(routes);
     let nostr_keys = Keys::parse(&env::var("NOSTR_NSEC").context("NOSTR_NSEC missing")?)?;
 
@@ -1018,7 +1031,8 @@ async fn run() -> Result<()> {
     let receiver_routes = routes.clone();
     let matrix_sender = matrix_client.clone();
     let sender_origins = origins.clone();
-    let vector_user_mappings = user_mappings.clone();
+    let vector_user_mappings = matrix_user_mappings.clone();
+    let sender_user_mappings = user_mappings.clone();
     let vector_transfers = Arc::new(Semaphore::new(2));
     let receiver_reactions = reaction_bridge.clone();
     let (ready_tx, ready_rx) = oneshot::channel();
@@ -1054,6 +1068,7 @@ async fn run() -> Result<()> {
                     reply_quote,
                     sender,
                     text,
+                    mentions,
                     attachment,
                     part,
                     part_count,
@@ -1086,8 +1101,9 @@ async fn run() -> Result<()> {
                             vector_event_id,
                             reply_to,
                             reply_quote,
-                            sender,
+                            sender_user_mappings.vector_sender(&sender, &vector_user_mappings),
                             text,
+                            mentions,
                             attachment,
                             part,
                             max_attachment_size,
@@ -1112,6 +1128,7 @@ async fn run() -> Result<()> {
                     vector_event_id,
                     sender,
                     text,
+                    mentions,
                     edited_at,
                 } => {
                     if let Some(room_id) = receiver_routes.to_matrix.get(&channel_id) {
@@ -1139,8 +1156,9 @@ async fn run() -> Result<()> {
                             room_id.clone(),
                             channel_id,
                             vector_event_id,
-                            sender,
+                            sender_user_mappings.vector_sender(&sender, &vector_user_mappings),
                             text,
+                            mentions,
                         ));
                     } else {
                         warn!("Ignoring Vector edit from unmapped channel {channel_id}");
@@ -1970,17 +1988,34 @@ mod tests {
         requests.recv().await.unwrap();
         let dir = TestDir::new();
         let origins = Arc::new(BridgeOrigins::open(&dir.0.join("journal")).unwrap());
+        let matrix_mappings = Arc::new(mentions::MatrixUserMappings::parse(
+            r#"{"npub10unfk7ljxnkqqtc5rklgrf5732crycv3lzmjza96da4aha00532qjtscra":"@th2tran:matrix.org","npub1cpfcgp5pegcre5q9gxxl2am34yznvxz74n2ucqmlefnxta5mwdvsgqkxg8":"@roger:elsewhere.org"}"#,
+        ).unwrap());
+        let nostr_mappings = mentions::UserMappings::parse(
+            r#"{"@th2tran":"npub10unfk7ljxnkqqtc5rklgrf5732crycv3lzmjza96da4aha00532qjtscra"}"#,
+        )
+        .unwrap();
+        let text = "# Heading\n\n**bold** @Bob @Roger Hanson (InfamousOG1973)";
+        let start = text.find("@Roger").unwrap();
         forward_vector_message(
             room.client(),
             origins,
-            Arc::new(mentions::UserMappings::default()),
+            matrix_mappings.clone(),
             room.room_id().to_owned(),
             "channel".into(),
             "vector-event".into(),
             None,
             None,
-            "alice".into(),
-            "# Heading\n\n**bold**".into(),
+            nostr_mappings.vector_sender(
+                "Thanh-Hai Tran (npub10unfk7ljxnkqqtc5rklgrf5732crycv3lzmjza96da4aha00532qjtscra)",
+                &matrix_mappings,
+            ),
+            text.into(),
+            vec![protocol::UserMention {
+                start,
+                end: text.len(),
+                npub: "npub1cpfcgp5pegcre5q9gxxl2am34yznvxz74n2ucqmlefnxta5mwdvsgqkxg8".into(),
+            }],
             None,
             0,
             1024,
@@ -1993,11 +2028,24 @@ mod tests {
             .unwrap();
         let payload: serde_json::Value =
             serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
-        assert_eq!(payload["body"], "[alice]: # Heading\n\n**bold**");
+        assert_eq!(
+            payload["body"],
+            "@Thanh-Hai Tran: # Heading\n\n**bold** @Bob @Roger Hanson (InfamousOG1973)"
+        );
         assert_eq!(payload["format"], "org.matrix.custom.html");
         let html = payload["formatted_body"].as_str().unwrap();
+        assert!(
+            html.contains(
+                r#"<a href="https://matrix.to/#/@th2tran:matrix.org">@Thanh-Hai Tran</a>:"#
+            ),
+            "{html}"
+        );
         assert!(html.contains("<h1>Heading</h1>"), "{html}");
         assert!(html.contains("<strong>bold</strong>"), "{html}");
+        assert!(
+            html.contains(r#"<a href="https://matrix.to/#/@Bob:example.org">@Bob</a> <a href="https://matrix.to/#/@roger:elsewhere.org">@Roger Hanson (InfamousOG1973)</a>"#),
+            "{html}"
+        );
         server.abort();
     }
 
@@ -2026,15 +2074,22 @@ mod tests {
         origins
             .record_link("!room:example.org", "channel", "$original", "vector-event")
             .unwrap();
+        let matrix_mappings = Arc::new(mentions::MatrixUserMappings::parse(
+            r#"{"npub10unfk7ljxnkqqtc5rklgrf5732crycv3lzmjza96da4aha00532qjtscra":"@th2tran:matrix.org"}"#,
+        ).unwrap());
         forward_vector_edit(
             room.client(),
             origins,
-            Arc::new(mentions::UserMappings::default()),
+            matrix_mappings.clone(),
             room.room_id().to_owned(),
             "channel".into(),
             "vector-event".into(),
-            "alice".into(),
-            "**edited**".into(),
+            mentions::UserMappings::default().vector_sender(
+                "Thanh-Hai Tran (npub10unfk7ljxnkqqtc5rklgrf5732crycv3lzmjza96da4aha00532qjtscra)",
+                &matrix_mappings,
+            ),
+            "**edited** @Bob".into(),
+            vec![],
         )
         .await
         .unwrap();
@@ -2045,12 +2100,29 @@ mod tests {
         let payload: serde_json::Value =
             serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(payload["m.relates_to"]["rel_type"], "m.replace");
-        assert_eq!(payload["m.new_content"]["body"], "[alice]: **edited**");
+        assert_eq!(
+            payload["m.new_content"]["body"],
+            "@Thanh-Hai Tran: **edited** @Bob"
+        );
         assert!(
             payload["m.new_content"]["formatted_body"]
                 .as_str()
                 .unwrap()
                 .contains("<strong>edited</strong>")
+        );
+        assert!(
+            payload["m.new_content"]["formatted_body"]
+                .as_str()
+                .unwrap()
+                .contains(
+                    r#"<a href="https://matrix.to/#/@th2tran:matrix.org">@Thanh-Hai Tran</a>:"#
+                )
+        );
+        assert!(
+            payload["m.new_content"]["formatted_body"]
+                .as_str()
+                .unwrap()
+                .contains(r#"<a href="https://matrix.to/#/@Bob:example.org">@Bob</a>"#)
         );
         server.abort();
     }
@@ -2067,12 +2139,14 @@ mod tests {
         forward_vector_edit(
             room.client(),
             origins,
-            Arc::new(mentions::UserMappings::default()),
+            Arc::new(mentions::MatrixUserMappings::default()),
             room.room_id().to_owned(),
             "channel".into(),
             "vector-media".into(),
-            "alice".into(),
+            mentions::UserMappings::default()
+                .vector_sender("alice", &mentions::MatrixUserMappings::default()),
             "**caption**".into(),
+            vec![],
         )
         .await
         .unwrap();

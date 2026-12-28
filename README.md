@@ -94,12 +94,19 @@ Mapped mentions in Matrix text, replies, captions, and edits become Vector's
 and other links are left unchanged. The Vector SDK recognizes the npub in
 message content; it does not add a separate Nostr `p` tag for user mentions.
 
-Vector `@handles` in messages and edits are rendered as Matrix user links using
-the Matrix bot's homeserver. When a handle is accompanied by an npub, the link
-uses the corresponding Matrix ID from this mapping file; if no mapping matches,
-the handle is left unlinked. Handles without an npub are treated as Matrix
-localparts on the bot's homeserver. Mentions inside code and existing links are
-left unchanged.
+### Mapping Vector mentions to Matrix users
+
+Optionally copy `matrix-user-mappings.example.json` to
+`matrix-user-mappings.json` and map each Vector user's npub to a full Matrix
+user ID. Replace the example npubs with valid public keys. Mapped Vector
+mentions in messages, captions, and edits become Matrix user links; unmapped
+Vector mentions remain plain text. Plain `@UserName` mentions without an npub
+link to the same localpart on the Matrix bot's homeserver.
+An npub mapping links the sender's `@display name`; if no profile name is
+available, it links the mapped Matrix ID instead.
+Mentions inside code and existing links are left unchanged. Changes take effect
+on restart; a missing file disables this feature, while malformed mappings
+prevent startup.
 
 ### Community invites
 
@@ -221,8 +228,12 @@ and `./data/bridge.log`. On startup, it retains the 10 previous generations as
 audiences must be authorized to see the messages, even when both sides use
 end-to-end encryption. The bridge forwards new messages and mirrors edits and
 deletions, while ignoring its own bridged messages to avoid loops. Vector
-messages include the sender's profile name when available and always retain
-their npub when known. Profile names are not verified identities. Vector user
+messages with an npub in `matrix-user-mappings.json` link the sender's profile
+name to the mapped Matrix user. Otherwise, they show `@` followed by the
+sender's profile name when their npub is not in `nostr-user-mappings.json`,
+or retain the existing bracketed
+sender label. If no profile name is available, the npub is retained. Profile
+names are not verified identities. Vector user
 mentions also include the resolved profile name alongside the npub when
 available. Unicode emoji are
 preserved, and recognized GitHub-style standard shortcodes such as `:fire:`
