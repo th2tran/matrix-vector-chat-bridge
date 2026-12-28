@@ -951,12 +951,10 @@ async fn run() -> Result<()> {
     let mapping_path =
         env::var_os("BRIDGE_MAPPINGS_FILE").unwrap_or_else(|| "./bridge-mappings.json".into());
     let (mappings, routes) = load_routes(Path::new(&mapping_path))?;
-    let user_mappings = Arc::new(mentions::UserMappings::load(Path::new(
-        "./nostr-user-mappings.json",
-    ))?);
-    let matrix_user_mappings = Arc::new(mentions::MatrixUserMappings::load(Path::new(
-        "./matrix-user-mappings.json",
-    ))?);
+    let (user_mappings, matrix_user_mappings) =
+        mentions::load_user_mappings(Path::new("./user-mappings.json"))?;
+    let user_mappings = Arc::new(user_mappings);
+    let matrix_user_mappings = Arc::new(matrix_user_mappings);
     let routes = Arc::new(routes);
     let nostr_keys = Keys::parse(&env::var("NOSTR_NSEC").context("NOSTR_NSEC missing")?)?;
 

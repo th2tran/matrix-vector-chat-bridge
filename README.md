@@ -9,6 +9,58 @@ their current SQLite dependencies cannot be linked into one process. Both keep
 persistent local stores. Vector handles channel encryption, membership, and
 reconnection; the bridge does not implement Concord itself.
 
+## Features
+
+- **Multiple bridges:** Map multiple Matrix rooms to Vector community text
+  channels, with one room per channel and multiple channels per community.
+  Public and private channels are supported when the bot has access and the
+  required keys. Vector direct messages and voice channels are not bridged.
+- **Messages and replies:** Forward new messages in both directions. Replies
+  to bridged text messages retain their native reply relationship when the
+  parent can be found; otherwise, the bridge forwards the reply without the
+  relationship and includes a quote when available.
+- **Formatting:** Translate Matrix formatted HTML to Vector Markdown and
+  render Vector Markdown as Matrix HTML for messages, captions, and edits.
+  Common formatting includes emphasis, links, lists, headings, quotes, and
+  code. Platform-specific formatting may not translate exactly.
+- **Mentions and sender identity:** Map Matrix user mentions to Vector npubs
+  and Vector npubs to Matrix user links using one optional mapping file.
+  Plain Vector `@UserName` mentions link to the same localpart on the Matrix
+  bot's homeserver. Mapped Vector senders link to their Matrix users; other
+  senders retain a display label. Profile names are not verified identities.
+- **Emoji:** Preserve Unicode emoji and convert recognized standard shortcodes
+  such as `:fire:` on both sides. Unknown or custom image emoji shortcodes are
+  left as text; custom emoji images are not bridged.
+- **Attachments:** Transfer images, audio, video, and other files in both
+  directions, including captions and encrypted Matrix media. Multiple Vector
+  attachments become separate Matrix messages, with the caption on the first.
+  A configurable per-file size limit defaults to 20 MiB; unavailable or
+  oversized files are replaced with a notice while retaining the caption.
+- **Edits:** Mirror edits to bridged text and media captions in both
+  directions, updating the original destination message. Attachment
+  replacement and adding or removing attachments are not bridged.
+- **Deletions:** Mirror message deletions and Matrix redactions in both
+  directions, including image and other attachment messages. Deleting a
+  Matrix part of a multi-attachment Vector post also removes its other
+  bridged Matrix parts. Deleting another user's Vector post requires the
+  appropriate community permissions and role hierarchy.
+- **Reactions:** Forward standard emoji reactions and their removal in both
+  directions. Reactions appear under the bridge account; identical reactions
+  from multiple people share one bridged reaction until the last is removed.
+  Custom image reactions and reactions to unbridged messages are not bridged;
+  reactions missed while the bridge is offline are not reconciled.
+- **Membership and sessions:** Optionally restore or join mapped Vector
+  communities from invite links. Support encrypted Matrix rooms and persist
+  Vector state, the Matrix login session and encryption store, and message
+  mappings across restarts.
+- **Loop prevention and operations:** Track bridged events to suppress echoes
+  and duplicates while allowing messages from other Matrix devices on the
+  bridge account. Log bridge and worker activity with rotation. Delivery is
+  best effort: failures are logged and are not automatically retried.
+
+The bridge republishes content to the destination audience, even for encrypted
+rooms and channels; both audiences must be authorized to receive it.
+
 ## Setup
 
 1. Install a recent Rust toolchain, C/C++ build tools, `pkg-config`, SQLite, and
@@ -78,35 +130,53 @@ its `https://vectorapp.io/go#c/<community_id>/<channel_id>` path contains both
 appear only once, but multiple channels may belong to the same community.
 Mappings take effect on restart.
 
-### Mapping Matrix mentions to Nostr users
+### Mapping users and mentions
 
-Optionally copy `nostr-user-mappings.example.json` to
-`nostr-user-mappings.json` and replace the placeholders with valid Nostr
-public keys. The file is a JSON object mapping `@localpart` or a full Matrix
-ID such as `@alice:example.org` to an `npub`. Full IDs take precedence over
-localparts for Matrix user links, and localpart mappings for links apply to all
-homeservers. Plain-text mentions must match a mapping key exactly. Use full IDs
-to distinguish users. Changes take effect on restart; a missing file disables
-this feature, while malformed mappings prevent startup.
+Optionally copy `user-mappings.example.json` to `user-mappings.json`. Each
+key is a valid Vector user's Nostr `npub`. Its optional `matrix_id` is the full
+Matrix ID used for Vector-to-Matrix sender and mention links. Its optional
+`matrix_mentions` array contains Matrix `@localpart` or full-ID aliases to
+convert to that npub when bridging to Vector. The `matrix_id` itself is also
+recognized in Matrix-to-Vector mentions. Each entry must have a Matrix ID,
+at least one mention alias, or both; an alias cannot map to multiple npubs.
 
-Mapped mentions in Matrix text, replies, captions, and edits become Vector's
-`@npub...` mentions. Matrix user links are resolved by their target ID; code
-and other links are left unchanged. The Vector SDK recognizes the npub in
-message content; it does not add a separate Nostr `p` tag for user mentions.
+Full IDs take precedence over localpart aliases for Matrix user links, and
+localpart aliases for links apply to all homeservers. Plain-text mentions must
+match an ID or alias exactly. Use full IDs to distinguish users. Mapped
+mentions in Matrix text, replies, captions, and edits become Vector `@npub...`
+mentions. The Vector SDK recognizes the npub in message content; it does not
+add a separate Nostr `p` tag for user mentions.
 
-### Mapping Vector mentions to Matrix users
+Mapped Vector mentions and senders become Matrix user links when a `matrix_id`
+is configured. Unmapped Vector npub mentions remain plain text. Plain Vector
+`@UserName` mentions without an npub link to the same localpart on the bot's
+homeserver. Mentions inside code and existing links are left unchanged.
+Changes take effect on restart; malformed mappings prevent startup.
+If the file is missing, mapped mentions are disabled unless an existing
+legacy configuration is detected, in which case startup reports a migration
+error.
 
-Optionally copy `matrix-user-mappings.example.json` to
-`matrix-user-mappings.json` and map each Vector user's npub to a full Matrix
-user ID. Replace the example npubs with valid public keys. Mapped Vector
-mentions in messages, captions, and edits become Matrix user links; unmapped
-Vector mentions remain plain text. Plain `@UserName` mentions without an npub
-link to the same localpart on the Matrix bot's homeserver.
-An npub mapping links the sender's `@display name`; if no profile name is
-available, it links the mapped Matrix ID instead.
-Mentions inside code and existing links are left unchanged. Changes take effect
-on restart; a missing file disables this feature, while malformed mappings
-prevent startup.
+### Switching the Matrix bridge account
+
+The Matrix store and saved session are tied to the configured account and
+device. To switch accounts:
+
+1. Stop the bridge. Back up the existing `MATRIX_STORE_PATH`, including its
+   session, encryption state, and `.bridge-origins.sqlite3` journal. Keep the
+   backup private.
+2. Update `MATRIX_USERNAME` and `MATRIX_PASSWORD` in `.env`, and set
+   `MATRIX_STORE_PATH` to a new, empty, writable directory outside the
+   repository. Update `MATRIX_HOMESERVER` too if the new account uses a
+   different homeserver.
+3. Invite the new account to every mapped Matrix room and have it join.
+   Ensure it has the required room permissions. For encrypted rooms, verify
+   its new device and ensure it receives the room keys.
+4. Leave `VECTOR_DATA_DIR` and `NOSTR_NSEC` unchanged, then restart the bridge.
+
+The new store starts with an empty message journal. Replies, edits, deletions,
+and reactions involving messages bridged before the switch may not
+synchronize. Keep the old store if you need to switch back; do not reuse it
+with the new account or delete only its session file.
 
 ### Community invites
 
@@ -228,12 +298,12 @@ and `./data/bridge.log`. On startup, it retains the 10 previous generations as
 audiences must be authorized to see the messages, even when both sides use
 end-to-end encryption. The bridge forwards new messages and mirrors edits and
 deletions, while ignoring its own bridged messages to avoid loops. Vector
-messages with an npub in `matrix-user-mappings.json` link the sender's profile
-name to the mapped Matrix user. Otherwise, they show `@` followed by the
-sender's profile name when their npub is not in `nostr-user-mappings.json`,
-or retain the existing bracketed
-sender label. If no profile name is available, the npub is retained. Profile
-names are not verified identities. Vector user
+messages with an npub and Matrix ID in `user-mappings.json` link the sender's
+profile name to the mapped Matrix user. Otherwise, they show `@` followed by
+the sender's profile name when their npub is not in `user-mappings.json`, or
+retain the existing bracketed sender label. If no profile name is available,
+the mapped Matrix ID or the npub is shown. Profile names are not verified
+identities. Vector user
 mentions also include the resolved profile name alongside the npub when
 available. Unicode emoji are
 preserved, and recognized GitHub-style standard shortcodes such as `:fire:`

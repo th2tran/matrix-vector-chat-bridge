@@ -4,6 +4,7 @@ use anyhow::{Context, Result, bail};
 use matrix_sdk::ruma::{MatrixToUri, UserId, matrix_uri::MatrixId};
 use nostr_sdk::prelude::{PublicKey, ToBech32};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use serde::Deserialize;
 
 #[derive(Default)]
 pub struct UserMappings(HashMap<String, String>);
@@ -16,25 +17,92 @@ pub struct VectorSender {
     pub matrix_user_id: Option<String>,
 }
 
-impl MatrixUserMappings {
-    pub fn load(path: &Path) -> Result<Self> {
-        let json = match fs::read_to_string(path) {
-            Ok(json) => json,
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                tracing::info!(
-                    "No Matrix user mapping file at {}; Vector mentions remain plain text",
-                    path.display()
-                );
-                return Ok(Self::default());
-            }
-            Err(error) => {
-                return Err(error).with_context(|| format!("failed to read {}", path.display()));
-            }
-        };
-        Self::parse(&json)
-            .with_context(|| format!("invalid Matrix user mapping file {}", path.display()))
-    }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UserMappingEntry {
+    matrix_id: Option<String>,
+    #[serde(default)]
+    matrix_mentions: Vec<String>,
+}
 
+pub fn load_user_mappings(path: &Path) -> Result<(UserMappings, MatrixUserMappings)> {
+    let json = match fs::read_to_string(path) {
+        Ok(json) => json,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let parent = path.parent().unwrap_or_else(|| Path::new("."));
+            for name in ["nostr-user-mappings.json", "matrix-user-mappings.json"] {
+                let legacy = parent.join(name);
+                if legacy
+                    .try_exists()
+                    .with_context(|| format!("failed to check {}", legacy.display()))?
+                {
+                    bail!(
+                        "legacy user mapping file {} exists, but {} is missing; migrate the mappings to the combined file",
+                        legacy.display(),
+                        path.display()
+                    );
+                }
+            }
+            tracing::info!(
+                "No user mapping file at {}; mapped mentions are disabled",
+                path.display()
+            );
+            return Ok((UserMappings::default(), MatrixUserMappings::default()));
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to read {}", path.display()));
+        }
+    };
+    parse_user_mappings(&json)
+        .with_context(|| format!("invalid user mapping file {}", path.display()))
+}
+
+fn validate_matrix_mention(user: &str) -> Result<()> {
+    let id = if user.contains(':') {
+        user.to_owned()
+    } else {
+        format!("{user}:example.org")
+    };
+    if !user.starts_with('@') || UserId::parse(&id).is_err() {
+        bail!("invalid Matrix user mapping key {user:?}");
+    }
+    Ok(())
+}
+
+fn parse_user_mappings(json: &str) -> Result<(UserMappings, MatrixUserMappings)> {
+    let entries: HashMap<String, UserMappingEntry> = serde_json::from_str(json)?;
+    let mut to_vector = HashMap::new();
+    let mut to_matrix = HashMap::new();
+    for (npub, entry) in entries {
+        if !npub.starts_with("npub1") {
+            bail!("user mapping key must be a Nostr npub: {npub:?}");
+        }
+        let public_key =
+            PublicKey::parse(&npub).with_context(|| format!("invalid npub {npub:?}"))?;
+        let npub = public_key.to_bech32()?;
+        if entry.matrix_id.is_none() && entry.matrix_mentions.is_empty() {
+            bail!("mapping for {npub} must contain a Matrix ID or mention alias");
+        }
+        if let Some(user_id) = entry.matrix_id.as_ref() {
+            UserId::parse(user_id).with_context(|| format!("invalid Matrix user ID for {npub}"))?;
+            if to_matrix.insert(npub.clone(), user_id.clone()).is_some() {
+                bail!("duplicate mapping for {npub}");
+            }
+        }
+        for user in entry.matrix_id.into_iter().chain(entry.matrix_mentions) {
+            validate_matrix_mention(&user)?;
+            if let Some(previous) = to_vector.insert(user.clone(), npub.clone()) {
+                if previous != npub {
+                    bail!("Matrix mention {user:?} maps to multiple npubs");
+                }
+            }
+        }
+    }
+    Ok((UserMappings(to_vector), MatrixUserMappings(to_matrix)))
+}
+
+impl MatrixUserMappings {
+    #[cfg(test)]
     pub(crate) fn parse(json: &str) -> Result<Self> {
         let mappings: HashMap<String, String> = serde_json::from_str(json)?;
         for (key, user_id) in &mappings {
@@ -53,36 +121,12 @@ impl MatrixUserMappings {
 }
 
 impl UserMappings {
-    pub fn load(path: &Path) -> Result<Self> {
-        let json = match fs::read_to_string(path) {
-            Ok(json) => json,
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                tracing::info!(
-                    "No Nostr user mapping file at {}; mentions are disabled",
-                    path.display()
-                );
-                return Ok(Self::default());
-            }
-            Err(error) => {
-                return Err(error).with_context(|| format!("failed to read {}", path.display()));
-            }
-        };
-        Self::parse(&json)
-            .with_context(|| format!("invalid Nostr user mapping file {}", path.display()))
-    }
-
+    #[cfg(test)]
     pub(crate) fn parse(json: &str) -> Result<Self> {
         let mappings: HashMap<String, String> = serde_json::from_str(json)?;
         let mut result = HashMap::new();
         for (user, npub) in mappings {
-            let id = if user.contains(':') {
-                user.clone()
-            } else {
-                format!("{user}:example.org")
-            };
-            if !user.starts_with('@') || UserId::parse(&id).is_err() {
-                bail!("invalid Matrix user mapping key {user:?}");
-            }
+            validate_matrix_mention(&user)?;
             if !npub.starts_with("npub1") {
                 bail!("mapping for {user} must be a Nostr npub");
             }
@@ -331,12 +375,6 @@ mod tests {
         assert!(MatrixUserMappings::parse(r#"{"@Alice":"alice"}"#).is_err());
         assert!(MatrixUserMappings::parse(r#"{"@Alice":42}"#).is_err());
         assert!(MatrixUserMappings::parse(r#"{"npub1invalid":"@alice:example.org"}"#).is_err());
-        assert!(
-            MatrixUserMappings::load(Path::new("/nonexistent-matrix-user-mappings-test.json"))
-                .unwrap()
-                .0
-                .is_empty()
-        );
     }
 
     #[test]
@@ -368,12 +406,89 @@ mod tests {
         assert!(UserMappings::parse(r#"{"@alice":"npub1invalid"}"#).is_err());
         assert!(UserMappings::parse(r#"{"@alice":42}"#).is_err());
         assert!(UserMappings::parse(&format!(r#"{{"@alice:example.org":"{npub}"}}"#)).is_ok());
-        assert!(
-            UserMappings::load(Path::new("/nonexistent-nostr-user-mappings-test.json"))
-                .unwrap()
-                .0
-                .is_empty()
+    }
+
+    #[test]
+    fn combined_mappings_support_both_directions_and_alias_only_entries() {
+        let npub = Keys::generate().public_key().to_bech32().unwrap();
+        let alias_only = Keys::generate().public_key().to_bech32().unwrap();
+        let json = serde_json::json!({
+            npub.clone(): {
+                "matrix_id": "@alice:example.org",
+                "matrix_mentions": ["@Alice_Vector"]
+            },
+            alias_only.clone(): { "matrix_mentions": ["@other"] }
+        });
+        let (to_vector, to_matrix) = parse_user_mappings(&json.to_string()).unwrap();
+        assert_eq!(
+            to_vector.convert("@Alice_Vector @alice:example.org @other"),
+            format!("@{npub} @{npub} @{alias_only}")
         );
+        assert_eq!(to_matrix.for_npub(&npub), Some("@alice:example.org"));
+        assert_eq!(to_matrix.for_npub(&alias_only), None);
+        assert_eq!(
+            to_vector
+                .vector_sender(&format!("Alice ({npub})"), &to_matrix)
+                .matrix_user_id
+                .as_deref(),
+            Some("@alice:example.org")
+        );
+    }
+
+    #[test]
+    fn combined_mappings_reject_invalid_entries_and_conflicts() {
+        let first = Keys::generate().public_key().to_bech32().unwrap();
+        let second = Keys::generate().public_key().to_bech32().unwrap();
+        for invalid in [
+            serde_json::json!({"not-an-npub": {"matrix_id": "@alice:example.org"}}),
+            serde_json::json!({"npub1invalid": {"matrix_id": "@alice:example.org"}}),
+            serde_json::json!({first.clone(): {"matrix_id": "@alice"}}),
+            serde_json::json!({first.clone(): {"matrix_mentions": ["alice"]}}),
+            serde_json::json!({first.clone(): {}}),
+            serde_json::json!({first.clone(): {"matrix_id": "@alice:example.org", "typo": 1}}),
+            serde_json::json!({
+                first.clone(): {"matrix_mentions": ["@alice"]},
+                second.clone(): {"matrix_mentions": ["@alice"]}
+            }),
+            serde_json::json!({
+                first.clone(): {"matrix_id": "@alice:example.org"},
+                second.clone(): {"matrix_mentions": ["@alice:example.org"]}
+            }),
+        ] {
+            assert!(
+                parse_user_mappings(&invalid.to_string()).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_combined_file_detects_legacy_configuration() {
+        let dir = std::env::temp_dir().join(format!(
+            "bridge-user-mappings-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("user-mappings.json");
+        let (to_vector, to_matrix) = load_user_mappings(&path).unwrap();
+        assert!(to_vector.0.is_empty());
+        assert!(to_matrix.0.is_empty());
+        let legacy = dir.join("nostr-user-mappings.json");
+        fs::write(&legacy, "{}").unwrap();
+        let error = match load_user_mappings(&path) {
+            Err(error) => error,
+            Ok(_) => panic!("missing combined configuration unexpectedly accepted"),
+        };
+        assert!(error.to_string().contains("migrate"));
+        fs::write(&path, "{}").unwrap();
+        assert!(load_user_mappings(&path).is_ok());
+        fs::remove_file(path).unwrap();
+        fs::remove_file(legacy).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]

@@ -3,12 +3,9 @@
 /matrix_store
 /vector_store
 /vector-worker/target
-/data/matrix_store
-/data/vector_store
-/data/bridge.log*
+/data
 /bridge-mappings.json
-/nostr-user-mappings.json
-/matrix-user-mappings.json
+/user-mappings.json
 .matrix-session.json
 .bridge-origins.sqlite3*
 /.idea/

@@ -1,0 +1,9 @@
+{
+  "npub1replace-with-alices-public-key": {
+    "matrix_id": "@alice:example.org",
+    "matrix_mentions": ["@alice"]
+  },
+  "npub1replace-with-bobs-public-key": {
+    "matrix_mentions": ["@bob"]
+  }
+}
