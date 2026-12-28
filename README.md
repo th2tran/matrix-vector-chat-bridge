@@ -29,6 +29,15 @@ For development, install `cargo-watch` with `cargo install cargo-watch`, then ru
 `cargo watch -x run` to rebuild and restart on source changes. Stop any existing
 bridge instance first; only one instance should use the Matrix store.
 
+In interactive Bash shells, `cargo build`, `cargo check`, and `cargo test`
+automatically increment the package version in `Cargo.toml` and `Cargo.lock`
+when run from this repository or one of its subdirectories. The default bump is
+patch; set `CARGO_VERSION_BUMP=major`, `minor`, or `patch` for a specific bump
+(for example, `CARGO_VERSION_BUMP=minor cargo build`). Major bumps reset minor
+and patch to zero; minor bumps reset patch to zero. This hook is loaded from
+`~/.bashrc`; open a new shell or run `source ~/.bashrc` to enable it. Other
+Cargo commands and commands run outside this repository do not bump the version.
+
 ### Debugging in Visual Studio Code
 
 1. Stop any running bridge or `cargo watch` session. Only one instance should
