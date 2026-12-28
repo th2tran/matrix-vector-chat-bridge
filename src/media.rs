@@ -31,6 +31,7 @@ pub fn matrix_media_content(
     mime: &mime_guess::mime::Mime,
     size: usize,
     caption: String,
+    formatted: Option<FormattedBody>,
     source: MediaSource,
 ) -> Result<RoomMessageEventContent> {
     let size = u64::try_from(size)?
@@ -42,6 +43,7 @@ pub fn matrix_media_content(
             info.mimetype = Some(mime.to_string());
             info.size = Some(size);
             let mut content = ImageMessageEventContent::new(caption, source);
+            content.formatted = formatted;
             content.filename = Some(name);
             content.info = Some(Box::new(info));
             MessageType::Image(content)
@@ -51,6 +53,7 @@ pub fn matrix_media_content(
             info.mimetype = Some(mime.to_string());
             info.size = Some(size);
             let mut content = VideoMessageEventContent::new(caption, source);
+            content.formatted = formatted;
             content.filename = Some(name);
             content.info = Some(Box::new(info));
             MessageType::Video(content)
@@ -60,6 +63,7 @@ pub fn matrix_media_content(
             info.mimetype = Some(mime.to_string());
             info.size = Some(size);
             let mut content = AudioMessageEventContent::new(caption, source);
+            content.formatted = formatted;
             content.filename = Some(name);
             content.info = Some(Box::new(info));
             MessageType::Audio(content)
@@ -69,6 +73,7 @@ pub fn matrix_media_content(
             info.mimetype = Some(mime.to_string());
             info.size = Some(size);
             let mut content = FileMessageEventContent::new(caption, source);
+            content.formatted = formatted;
             content.filename = Some(name);
             content.info = Some(Box::new(info));
             MessageType::File(content)
@@ -259,12 +264,14 @@ mod tests {
                 &mime.parse().unwrap(),
                 3,
                 "caption".into(),
+                Some(FormattedBody::html("<p><strong>caption</strong></p>")),
                 source,
             )
             .unwrap();
             let json = serde_json::to_value(&content).unwrap();
             assert_eq!(json["msgtype"], expected);
             assert_eq!(json["body"], "caption");
+            assert_eq!(json["formatted_body"], "<p><strong>caption</strong></p>");
             assert_eq!(json["filename"], "test");
             assert_eq!(json["info"]["size"], 3);
             let read = matrix_attachment(&content.msgtype).unwrap();

@@ -155,6 +155,13 @@ message. Attachment changes, attachment replacement, and adding or removing
 attachments are not bridged. Edits to unmapped or pre-bridge messages are
 ignored. Edits sent through the bridge account are ignored to prevent loops.
 
+Markdown formatting is bridged for text, captions, and edits. Vector Markdown
+is rendered as Matrix HTML, and Matrix formatted HTML is converted to Markdown
+for Vector. Common formatting such as emphasis, links, lists, headings, quotes,
+and code is supported; platform-specific formatting may not translate exactly.
+Matrix plain-text messages are forwarded as written. Raw HTML in Vector messages
+is treated as text rather than passed through as HTML.
+
 Standard emoji reactions to bridged messages are forwarded in both directions.
 They appear under the bridge account rather than the original reactor, and
 multiple people reacting with the same emoji share one bridged reaction.

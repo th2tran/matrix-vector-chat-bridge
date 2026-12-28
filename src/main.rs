@@ -1,4 +1,5 @@
 mod emoji;
+mod formatting;
 mod media;
 mod origins;
 mod protocol;
@@ -337,6 +338,25 @@ fn matrix_custom_emoji(formatted: Option<&FormattedBody>) -> HashSet<String> {
     custom
 }
 
+fn matrix_to_vector_message(
+    sender: &str,
+    body: &str,
+    formatted: Option<&FormattedBody>,
+    is_reply: bool,
+) -> String {
+    let markdown = formatting::matrix_to_markdown(body, formatted, is_reply);
+    let custom_emoji = matrix_custom_emoji(formatted);
+    let separator = if formatted.is_some_and(|body| body.format == MessageFormat::Html) {
+        "\n\n"
+    } else {
+        " "
+    };
+    format!(
+        "[{sender}]:{separator}{}",
+        emoji::convert_shortcodes(&markdown, &custom_emoji)
+    )
+}
+
 fn matrix_reply_target(content: &RoomMessageEventContent) -> Option<&EventId> {
     match content.relates_to.as_ref()? {
         Relation::Reply(reply) => Some(&reply.in_reply_to.event_id),
@@ -360,8 +380,12 @@ fn quoted_message(quote: &str, body: &str) -> String {
     format!("{lines}\n\n{body}")
 }
 
-fn matrix_message(body: String, target: Option<OwnedEventId>) -> RoomMessageEventContent {
-    let mut content = RoomMessageEventContent::text_plain(body);
+fn matrix_message(
+    body: String,
+    html: String,
+    target: Option<OwnedEventId>,
+) -> RoomMessageEventContent {
+    let mut content = RoomMessageEventContent::text_html(body, html);
     if let Some(target) = target {
         content.relates_to = Some(Relation::Reply(MatrixReply::with_event_id(target)));
     }
@@ -454,6 +478,7 @@ async fn forward_vector_message(
     } else {
         format!("[{sender}]: {text}")
     };
+    let mut fallback_quote = None;
     let target: Option<OwnedEventId> = if let Some(parent) = reply_to {
         match wait_for_link(
             || origins.linked_matrix(room_id.as_str(), &channel_id, &parent),
@@ -472,6 +497,7 @@ async fn forward_vector_message(
                 );
                 if let Some(quote) = reply_quote {
                     body = quoted_message(&quote, &body);
+                    fallback_quote = Some(quote);
                 }
                 None
             }
@@ -479,6 +505,7 @@ async fn forward_vector_message(
     } else {
         None
     };
+    let html = formatting::vector_to_html(&sender, &text, fallback_quote.as_deref());
     if origins
         .linked_part(room_id.as_str(), &channel_id, &vector_event_id, part)?
         .is_some()
@@ -505,6 +532,7 @@ async fn forward_vector_message(
                         &mime,
                         size,
                         body.clone(),
+                        Some(FormattedBody::html(html.clone())),
                         MediaSource::Encrypted(Box::new(file)),
                     ),
                     Ok(Err(error)) => Err(error.into()),
@@ -522,11 +550,21 @@ async fn forward_vector_message(
                         "Cannot upload Vector attachment {} to Matrix: {error:#}",
                         attachment.name
                     );
-                    RoomMessageEventContent::text_plain(attachment.unavailable_notice(&body))
+                    matrix_message(
+                        attachment.unavailable_notice(&body),
+                        format!(
+                            "{html}<p>{}</p>",
+                            formatting::escape_text(&format!(
+                                "[Attachment unavailable: {}]",
+                                attachment.name
+                            ))
+                        ),
+                        None,
+                    )
                 }
             }
         }
-        None => matrix_message(body, None),
+        None => matrix_message(body, html, None),
     };
     if let Some(target) = target {
         content.relates_to = Some(Relation::Reply(MatrixReply::with_event_id(target)));
@@ -610,10 +648,11 @@ async fn forward_vector_edit(
     } else {
         format!("[{sender}]: {text}")
     };
+    let html = formatting::vector_to_html(&sender, &text, None);
 
     let media_caption = EditedContent::MediaCaption {
         caption: Some(body.clone()),
-        formatted_caption: None,
+        formatted_caption: Some(FormattedBody::html(html.clone())),
         mentions: None,
     };
     let edit = match room.make_edit_event(&target_id, media_caption).await {
@@ -623,7 +662,7 @@ async fn forward_vector_edit(
                 error,
                 matrix_sdk::room::edit::EditError::IncompatibleEditType { .. }
             ) {
-                let new_content = RoomMessageEventContentWithoutRelation::text_plain(body);
+                let new_content = RoomMessageEventContentWithoutRelation::text_html(body, html);
                 room.make_edit_event(&target_id, EditedContent::RoomMessage(new_content))
                     .await
                     .context("cannot create Matrix text edit")?
@@ -1300,12 +1339,7 @@ async fn run() -> Result<()> {
                         None => return,
                     },
                 };
-                let custom_emoji = matrix_custom_emoji(formatted.as_ref());
-                let text = format!(
-                    "[{}]: {}",
-                    ev.sender.localpart(),
-                    emoji::convert_shortcodes(&body, &custom_emoji)
-                );
+                let text = matrix_to_vector_message(ev.sender.localpart(), &body, formatted.as_ref(), false);
                 let command = Command::Edit {
                     community_id: community_id.clone(),
                     channel_id: channel_id.clone(),
@@ -1368,7 +1402,7 @@ async fn run() -> Result<()> {
                     &body
                 };
                 let custom_emoji = matrix_custom_emoji(formatted.as_ref());
-                let message = format!("[{}]: {}", ev.sender.localpart(), emoji::convert_shortcodes(stripped, &custom_emoji));
+                let message = matrix_to_vector_message(ev.sender.localpart(), stripped, formatted.as_ref(), reply_to.is_some());
                 let (reply_to, message) = if let Some(parent) = reply_to {
                     let link = wait_for_link(
                         || origins.linked_vector(room.room_id().as_str(), channel_id, parent.as_str()),
@@ -1453,6 +1487,7 @@ mod tests {
     use matrix_sdk::ruma::api::{MatrixVersion, client::room::create_room};
     use std::{
         path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
         time::{SystemTime, UNIX_EPOCH},
     };
     use tokio::{io::AsyncReadExt, net::TcpListener};
@@ -1461,13 +1496,15 @@ mod tests {
 
     impl TestDir {
         fn new() -> Self {
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
             let path = env::temp_dir().join(format!(
-                "matrix-vector-bridge-test-{}-{}",
+                "matrix-vector-bridge-test-{}-{}-{}",
                 std::process::id(),
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap()
-                    .as_nanos()
+                    .as_nanos(),
+                NEXT_ID.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir(&path).unwrap();
             Self(path)
@@ -1524,19 +1561,34 @@ mod tests {
                     bytes.extend_from_slice(&buffer[..n]);
                 }
                 let request = String::from_utf8(bytes).unwrap();
-                let body = if request.starts_with("POST /_matrix/client/v3/createRoom") {
+                let missing = request.contains("/state/m.room.encryption/")
+                    || request.contains("/account_data/m.secret_storage.default_key");
+                let body = if missing {
+                    r#"{"errcode":"M_NOT_FOUND","error":"not found"}"#
+                } else if request.starts_with("POST /_matrix/client/v3/createRoom") {
                     r#"{"room_id":"!room:example.org"}"#
+                } else if request.contains("/members") {
+                    r#"{"chunk":[]}"#
+                } else if request.starts_with("GET ")
+                    && request.contains("/event/")
+                    && request.contains("media")
+                {
+                    r#"{"type":"m.room.message","event_id":"$media","room_id":"!room:example.org","sender":"@bridge:example.org","origin_server_ts":1,"content":{"msgtype":"m.image","body":"original","filename":"image.png","url":"mxc://example.org/image"}}"#
+                } else if request.starts_with("GET ") && request.contains("/event/") {
+                    r#"{"type":"m.room.message","event_id":"$original","room_id":"!room:example.org","sender":"@bridge:example.org","origin_server_ts":1,"content":{"msgtype":"m.text","body":"original"}}"#
                 } else {
                     r#"{"event_id":"$bridged-reaction"}"#
                 };
                 if request.contains("/createRoom")
                     || request.contains("/send/m.reaction/")
+                    || request.contains("/send/m.room.message/")
                     || request.contains("/redact/")
                 {
                     requests.send(request).unwrap();
                 }
+                let status = if missing { "404 Not Found" } else { "200 OK" };
                 stream.write_all(format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 ).as_bytes()).await.unwrap();
             }
@@ -1723,8 +1775,140 @@ mod tests {
     }
 
     #[test]
+    fn matrix_to_vector_preserves_formatting_and_protected_emoji() {
+        let html = FormattedBody::html(
+            r#"<mx-reply><blockquote>earlier</blockquote></mx-reply><h1>Title</h1><p><strong>bold</strong> <code>:fire:</code> <img alt=":rocket:" src="mxc://example/emoji"> :heart:</p>"#,
+        );
+        let message = matrix_to_vector_message("alice", "fallback", Some(&html), true);
+        assert!(message.starts_with("[alice]:\n\n# Title"), "{message}");
+        assert!(!message.contains("earlier"));
+        assert!(message.contains("**bold**"), "{message}");
+        assert!(message.contains("`:fire:`"), "{message}");
+        assert!(message.contains(":rocket:"), "{message}");
+        assert!(message.contains("❤️"), "{message}");
+        assert_eq!(
+            matrix_to_vector_message("alice", "plain :fire:", None, false),
+            "[alice]: plain 🔥"
+        );
+    }
+
+    #[tokio::test]
+    async fn vector_message_sends_formatted_matrix_event() {
+        let (room, mut requests, server) = test_reaction_room().await;
+        requests.recv().await.unwrap();
+        let dir = TestDir::new();
+        let origins = Arc::new(BridgeOrigins::open(&dir.0.join("journal")).unwrap());
+        forward_vector_message(
+            room.client(),
+            origins,
+            room.room_id().to_owned(),
+            "channel".into(),
+            "vector-event".into(),
+            None,
+            None,
+            "alice".into(),
+            "# Heading\n\n**bold**".into(),
+            None,
+            0,
+            1024,
+        )
+        .await
+        .unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let payload: serde_json::Value =
+            serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(payload["body"], "[alice]: # Heading\n\n**bold**");
+        assert_eq!(payload["format"], "org.matrix.custom.html");
+        let html = payload["formatted_body"].as_str().unwrap();
+        assert!(html.contains("<h1>Heading</h1>"), "{html}");
+        assert!(html.contains("<strong>bold</strong>"), "{html}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn vector_edit_sends_formatted_replacement() {
+        let (room, mut requests, server) = test_reaction_room().await;
+        requests.recv().await.unwrap();
+        let dir = TestDir::new();
+        let origins = Arc::new(BridgeOrigins::open(&dir.0.join("journal")).unwrap());
+        origins
+            .record_link("!room:example.org", "channel", "$original", "vector-event")
+            .unwrap();
+        forward_vector_edit(
+            room.client(),
+            origins,
+            room.room_id().to_owned(),
+            "channel".into(),
+            "vector-event".into(),
+            "alice".into(),
+            "**edited**".into(),
+        )
+        .await
+        .unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let payload: serde_json::Value =
+            serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(payload["m.relates_to"]["rel_type"], "m.replace");
+        assert_eq!(payload["m.new_content"]["body"], "[alice]: **edited**");
+        assert!(
+            payload["m.new_content"]["formatted_body"]
+                .as_str()
+                .unwrap()
+                .contains("<strong>edited</strong>")
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn vector_caption_edit_sends_formatted_replacement() {
+        let (room, mut requests, server) = test_reaction_room().await;
+        requests.recv().await.unwrap();
+        let dir = TestDir::new();
+        let origins = Arc::new(BridgeOrigins::open(&dir.0.join("journal")).unwrap());
+        origins
+            .record_link("!room:example.org", "channel", "$media", "vector-media")
+            .unwrap();
+        forward_vector_edit(
+            room.client(),
+            origins,
+            room.room_id().to_owned(),
+            "channel".into(),
+            "vector-media".into(),
+            "alice".into(),
+            "**caption**".into(),
+        )
+        .await
+        .unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let payload: serde_json::Value =
+            serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(payload["m.new_content"]["msgtype"], "m.image");
+        assert_eq!(payload["m.new_content"]["body"], "[alice]: **caption**");
+        assert!(
+            payload["m.new_content"]["formatted_body"]
+                .as_str()
+                .unwrap()
+                .contains("<strong>caption</strong>")
+        );
+        server.abort();
+    }
+
+    #[test]
     fn reply_relations_preserve_the_immediate_parent() {
-        let content = matrix_message("reply".into(), Some("$parent".try_into().unwrap()));
+        let content = matrix_message(
+            "reply".into(),
+            "<p>reply</p>".into(),
+            Some("$parent".try_into().unwrap()),
+        );
         assert_eq!(matrix_reply_target(&content).unwrap().as_str(), "$parent");
         let json = serde_json::to_value(&content).unwrap();
         assert_eq!(json["m.relates_to"]["m.in_reply_to"]["event_id"], "$parent");
