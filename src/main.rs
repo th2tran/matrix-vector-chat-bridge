@@ -17,9 +17,14 @@ use matrix_sdk::{
     authentication::matrix::MatrixSession,
     config::SyncSettings,
     ruma::{
-        OwnedRoomId, TransactionId,
-        events::room::message::{
-            MessageType, OriginalSyncRoomMessageEvent, RoomMessageEventContent,
+        EventId, OwnedEventId, OwnedRoomId, TransactionId,
+        events::{
+            AnySyncMessageLikeEvent, AnySyncTimelineEvent, SyncMessageLikeEvent,
+            relation::Reply as MatrixReply,
+            room::message::{
+                MessageType, OriginalSyncRoomMessageEvent, Relation, RoomMessageEventContent,
+                sanitize::remove_plain_reply_fallback,
+            },
         },
     },
 };
@@ -31,6 +36,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::Command as ProcessCommand,
     sync::{mpsc, oneshot},
+    task::JoinSet,
 };
 use tracing::{error, info, warn};
 use tracing_subscriber::fmt::writer::MakeWriterExt;
@@ -38,6 +44,173 @@ use tracing_subscriber::fmt::writer::MakeWriterExt;
 struct Routes {
     to_vector: HashMap<OwnedRoomId, (String, String)>,
     to_matrix: HashMap<String, OwnedRoomId>,
+}
+
+fn matrix_reply_target(content: &RoomMessageEventContent) -> Option<&EventId> {
+    match content.relates_to.as_ref()? {
+        Relation::Reply(reply) => Some(&reply.in_reply_to.event_id),
+        Relation::Thread(thread) => Some(
+            thread
+                .in_reply_to
+                .as_ref()
+                .filter(|_| !thread.is_falling_back)
+                .map_or(thread.event_id.as_ref(), |reply| reply.event_id.as_ref()),
+        ),
+        _ => None,
+    }
+}
+
+fn quoted_message(quote: &str, body: &str) -> String {
+    let lines = quote
+        .lines()
+        .map(|line| format!("> {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("{lines}\n\n{body}")
+}
+
+fn matrix_message(body: String, target: Option<OwnedEventId>) -> RoomMessageEventContent {
+    let mut content = RoomMessageEventContent::text_plain(body);
+    if let Some(target) = target {
+        content.relates_to = Some(Relation::Reply(MatrixReply::with_event_id(target)));
+    }
+    content
+}
+
+async fn wait_for_link<F>(mut lookup: F, timeout: Duration) -> Result<Option<String>>
+where
+    F: FnMut() -> Result<Option<String>>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Some(link) = lookup()? {
+            return Ok(Some(link));
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        tokio::time::sleep_until((now + Duration::from_millis(200)).min(deadline)).await;
+    }
+}
+
+const REPLY_LINK_WAIT: Duration = Duration::from_secs(30);
+
+async fn matrix_quote(room: &Room, event_id: &EventId) -> Option<String> {
+    let fetched = tokio::time::timeout(
+        Duration::from_secs(10),
+        room.load_or_fetch_event(event_id, None),
+    )
+    .await;
+    let event = match fetched {
+        Ok(Ok(event)) => event,
+        Ok(Err(error)) => {
+            warn!("Cannot fetch Matrix reply target {event_id}: {error}");
+            return None;
+        }
+        Err(_) => {
+            warn!("Timed out fetching Matrix reply target {event_id}");
+            return None;
+        }
+    };
+    let event = match event.raw().deserialize() {
+        Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(
+            SyncMessageLikeEvent::Original(event),
+        ))) => event,
+        Ok(_) => return None,
+        Err(error) => {
+            warn!("Cannot read Matrix reply target {event_id}: {error}");
+            return None;
+        }
+    };
+    let is_reply = matrix_reply_target(&event.content).is_some();
+    if let MessageType::Text(text) = event.content.msgtype {
+        let body = if is_reply {
+            remove_plain_reply_fallback(&text.body)
+        } else {
+            &text.body
+        };
+        Some(format!("{}: {body}", event.sender))
+    } else {
+        None
+    }
+}
+
+async fn forward_vector_message(
+    client: MatrixClient,
+    origins: Arc<BridgeOrigins>,
+    room_id: OwnedRoomId,
+    channel_id: String,
+    vector_event_id: String,
+    reply_to: Option<String>,
+    reply_quote: Option<String>,
+    sender: String,
+    text: String,
+) -> Result<()> {
+    if vector_event_id.is_empty() {
+        bail!("Vector message in channel {channel_id} has no event ID");
+    }
+    let Some(room) = client.get_room(&room_id) else {
+        warn!("Bot is not currently joined to Matrix room {room_id}");
+        return Ok(());
+    };
+    let mut body = format!("[{sender}]: {text}");
+    let target: Option<OwnedEventId> = if let Some(parent) = reply_to {
+        match wait_for_link(
+            || origins.linked_matrix(room_id.as_str(), &channel_id, &parent),
+            REPLY_LINK_WAIT,
+        )
+        .await?
+        {
+            Some(id) => Some(
+                id.as_str()
+                    .try_into()
+                    .context("invalid Matrix event ID in message journal")?,
+            ),
+            None => {
+                warn!(
+                    "No bridged Matrix message found for Vector reply target {parent} in channel {channel_id}; forwarding without a native reply"
+                );
+                if let Some(quote) = reply_quote {
+                    body = quoted_message(&quote, &body);
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let content = matrix_message(body, target);
+    let _send_guard = origins.send_lock.lock().await;
+    if origins
+        .linked_matrix(room_id.as_str(), &channel_id, &vector_event_id)?
+        .is_some()
+    {
+        warn!("Ignoring duplicate Vector message {vector_event_id} in channel {channel_id}");
+        return Ok(());
+    }
+    let transaction_id = TransactionId::new();
+    origins.record_pending(room_id.as_str(), transaction_id.as_str())?;
+    match room
+        .send(content)
+        .with_transaction_id(transaction_id.clone())
+        .await
+    {
+        Ok(result) => {
+            let event_id = result.response.event_id;
+            origins.record_matrix_send(
+                room_id.as_str(),
+                &channel_id,
+                transaction_id.as_str(),
+                event_id.as_str(),
+                &vector_event_id,
+            )?;
+        }
+        Err(error) => {
+            error!("Failed to send to Matrix room {room_id}; delivery is uncertain: {error}")
+        }
+    }
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -314,7 +487,18 @@ async fn run() -> Result<()> {
     let mut reader = tokio::spawn(async move {
         let mut lines = BufReader::new(stdout).lines();
         let mut ready_tx = Some(ready_tx);
-        while let Some(line) = lines.next_line().await? {
+        let mut forwarding = JoinSet::new();
+        loop {
+            let line = tokio::select! {
+                line = lines.next_line() => match line? {
+                    Some(line) => line,
+                    None => bail!("Vector worker output closed"),
+                },
+                Some(result) = forwarding.join_next(), if !forwarding.is_empty() => {
+                    result.context("Vector-to-Matrix forwarding task failed")??;
+                    continue;
+                }
+            };
             let Some(payload) = line.strip_prefix(PREFIX) else {
                 continue;
             };
@@ -326,47 +510,49 @@ async fn run() -> Result<()> {
                 }
                 Event::Message {
                     channel_id,
+                    vector_event_id,
+                    reply_to,
+                    reply_quote,
                     sender,
                     text,
                 } => {
                     if let Some(room_id) = receiver_routes.to_matrix.get(&channel_id) {
-                        if let Some(room) = matrix_sender.get_room(room_id) {
-                            let content =
-                                RoomMessageEventContent::text_plain(format!("[{sender}]: {text}"));
-                            let _send_guard = sender_origins.send_lock.lock().await;
-                            let transaction_id = TransactionId::new();
-                            sender_origins
-                                .record_pending(room_id.as_str(), transaction_id.as_str())?;
-                            match room
-                                .send(content)
-                                .with_transaction_id(transaction_id.clone())
-                                .await
-                            {
-                                Ok(result) => {
-                                    if !sender_origins.record_event(
-                                        room_id.as_str(),
-                                        transaction_id.as_str(),
-                                        result.response.event_id.as_str(),
-                                    )? {
-                                        bail!(
-                                            "Matrix send transaction disappeared from origin journal"
-                                        );
-                                    }
-                                }
-                                Err(e) => {
-                                    error!(
-                                        "Failed to send to Matrix room {room_id}; delivery is uncertain: {e}"
-                                    );
-                                }
-                            }
-                        } else {
-                            warn!("Bot is not currently joined to Matrix room {room_id}");
-                        }
+                        forwarding.spawn(forward_vector_message(
+                            matrix_sender.clone(),
+                            sender_origins.clone(),
+                            room_id.clone(),
+                            channel_id,
+                            vector_event_id,
+                            reply_to,
+                            reply_quote,
+                            sender,
+                            text,
+                        ));
+                    } else {
+                        warn!("Ignoring Vector message from unmapped channel {channel_id}");
                     }
+                }
+                Event::Sent {
+                    channel_id,
+                    matrix_event_id,
+                    vector_event_id,
+                } => {
+                    let room_id = receiver_routes
+                        .to_matrix
+                        .get(&channel_id)
+                        .context("Vector worker acknowledged an unmapped channel")?;
+                    if vector_event_id.is_empty() {
+                        bail!("Vector worker acknowledged an empty message ID");
+                    }
+                    sender_origins.record_link(
+                        room_id.as_str(),
+                        &channel_id,
+                        &matrix_event_id,
+                        &vector_event_id,
+                    )?;
                 }
             }
         }
-        bail!("Vector worker output closed")
     });
     tokio::time::timeout(Duration::from_secs(180), ready_rx)
         .await
@@ -380,6 +566,8 @@ async fn run() -> Result<()> {
         let own_id = own_matrix_id.clone();
         let origins = origins.clone();
         async move {
+            tokio::spawn(async move {
+            let reply_to = matrix_reply_target(&ev.content).map(ToOwned::to_owned);
             if let (Some((community_id, channel_id)), MessageType::Text(text)) =
                 (routes.to_vector.get(room.room_id()), ev.content.msgtype)
             {
@@ -407,15 +595,62 @@ async fn run() -> Result<()> {
                         return;
                     }
                 }
+                match origins.linked_vector(room.room_id().as_str(), channel_id, ev.event_id.as_str()) {
+                    Ok(Some(_)) => {
+                        warn!("Ignoring duplicate Matrix message {} in {}", ev.event_id, room.room_id());
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        error!("Failed to check Matrix message journal: {error:#}");
+                        return;
+                    }
+                }
+                let stripped = if reply_to.is_some() {
+                    remove_plain_reply_fallback(&text.body)
+                } else {
+                    &text.body
+                };
+                let message = format!("[{}]: {stripped}", ev.sender.localpart());
+                let (reply_to, message) = if let Some(parent) = reply_to {
+                    let link = wait_for_link(
+                        || origins.linked_vector(room.room_id().as_str(), channel_id, parent.as_str()),
+                        REPLY_LINK_WAIT,
+                    ).await;
+                    match link {
+                        Ok(Some(link)) => (Some(link), message),
+                        Ok(None) => {
+                            warn!("No bridged Vector message found for Matrix reply target {parent} in {}; forwarding without a native reply", room.room_id());
+                            let legacy_quote = &text.body[..text.body.len() - stripped.len()];
+                            let fallback = if !legacy_quote.is_empty() {
+                                format!("{legacy_quote}{message}")
+                            } else if let Some(quote) = matrix_quote(&room, &parent).await {
+                                quoted_message(&quote, &message)
+                            } else {
+                                message
+                            };
+                            (None, fallback)
+                        }
+                        Err(error) => {
+                            error!("Failed to resolve Matrix reply target {parent}: {error:#}");
+                            return;
+                        }
+                    }
+                } else {
+                    (None, message)
+                };
                 let command = Command::Send {
                     community_id: community_id.clone(),
                     channel_id: channel_id.clone(),
-                    text: format!("[{}]: {}", ev.sender.localpart(), text.body),
+                    matrix_event_id: ev.event_id.to_string(),
+                    reply_to,
+                    text: message,
                 };
                 if let Err(e) = tx.send(command).await {
                     error!("Failed to queue Matrix-to-Vector message: {e}");
                 }
             }
+            });
         }
     });
 
@@ -468,6 +703,142 @@ mod tests {
             r#"{"user_id":"@bridge:example.org","device_id":"TESTDEVICE","access_token":"test-token"}"#,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn reply_relations_preserve_the_immediate_parent() {
+        let content = matrix_message("reply".into(), Some("$parent".try_into().unwrap()));
+        assert_eq!(matrix_reply_target(&content).unwrap().as_str(), "$parent");
+        let json = serde_json::to_value(&content).unwrap();
+        assert_eq!(json["m.relates_to"]["m.in_reply_to"]["event_id"], "$parent");
+        assert_eq!(json["body"], "reply");
+
+        for (relation, expected) in [
+            (
+                serde_json::json!({"rel_type":"m.thread","event_id":"$root","m.in_reply_to":{"event_id":"$parent"},"is_falling_back":false}),
+                "$parent",
+            ),
+            (
+                serde_json::json!({"rel_type":"m.thread","event_id":"$root","m.in_reply_to":{"event_id":"$latest"},"is_falling_back":true}),
+                "$root",
+            ),
+        ] {
+            let content: RoomMessageEventContent = serde_json::from_value(serde_json::json!({
+                "msgtype":"m.text", "body":"reply", "m.relates_to":relation
+            }))
+            .unwrap();
+            assert_eq!(matrix_reply_target(&content).unwrap().as_str(), expected);
+        }
+        assert_eq!(
+            quoted_message("Alice: first\nsecond", "[Bob]: reply"),
+            "> Alice: first\n> second\n\n[Bob]: reply"
+        );
+        assert_eq!(
+            remove_plain_reply_fallback("> <@alice:example.org> original\n\n> keep this"),
+            "> keep this"
+        );
+        assert_eq!(
+            remove_plain_reply_fallback("> ordinary quoted text\n\nreply"),
+            "> ordinary quoted text\n\nreply"
+        );
+    }
+
+    #[tokio::test]
+    async fn message_links_persist_are_scoped_and_wait_for_in_flight_parents() {
+        let dir = TestDir::new();
+        let path = dir.0.join("journal.sqlite3");
+        let origins = Arc::new(BridgeOrigins::open(&path).unwrap());
+        origins.record_pending("!a:example.org", "txn").unwrap();
+        let waiting_origins = origins.clone();
+        let wait = tokio::spawn(async move {
+            wait_for_link(
+                || waiting_origins.linked_matrix("!a:example.org", "channel", "vector"),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap()
+        });
+        tokio::task::yield_now().await;
+        origins
+            .record_matrix_send("!a:example.org", "channel", "txn", "$matrix", "vector")
+            .unwrap();
+        assert_eq!(wait.await.unwrap().as_deref(), Some("$matrix"));
+        assert_eq!(
+            origins
+                .linked_vector("!a:example.org", "channel", "$matrix")
+                .unwrap()
+                .as_deref(),
+            Some("vector")
+        );
+        assert_eq!(
+            origins
+                .linked_vector("!other:example.org", "channel", "$matrix")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            origins
+                .linked_matrix("!a:example.org", "other", "vector")
+                .unwrap(),
+            None
+        );
+        assert!(
+            origins
+                .record_link("!a:example.org", "channel", "$matrix", "different")
+                .is_err()
+        );
+        assert!(
+            origins
+                .record_link("!a:example.org", "channel", "$different", "vector")
+                .is_err()
+        );
+        assert_eq!(
+            wait_for_link(
+                || origins.linked_matrix("!a:example.org", "channel", "missing"),
+                Duration::ZERO
+            )
+            .await
+            .unwrap(),
+            None
+        );
+        drop(origins);
+        let reopened = BridgeOrigins::open(&path).unwrap();
+        assert_eq!(
+            reopened
+                .linked_matrix("!a:example.org", "channel", "vector")
+                .unwrap()
+                .as_deref(),
+            Some("$matrix")
+        );
+        assert_eq!(
+            reopened
+                .classify(true, "!a:example.org", None, "$matrix")
+                .await
+                .unwrap(),
+            EventOrigin::Bridge
+        );
+    }
+
+    #[tokio::test]
+    async fn conflicting_link_does_not_resolve_matrix_send() {
+        let dir = TestDir::new();
+        let origins = BridgeOrigins::open(&dir.0.join("journal.sqlite3")).unwrap();
+        origins
+            .record_link("!a:example.org", "channel", "$existing", "vector")
+            .unwrap();
+        origins.record_pending("!a:example.org", "txn").unwrap();
+        assert!(
+            origins
+                .record_matrix_send("!a:example.org", "channel", "txn", "$new", "vector")
+                .is_err()
+        );
+        assert_eq!(
+            origins
+                .classify(true, "!a:example.org", None, "$new")
+                .await
+                .unwrap(),
+            EventOrigin::Uncertain
+        );
     }
 
     #[test]

@@ -1,0 +1,10 @@
+{
+  "version": "0.2.0",
+  "configurations": [{
+    "name": "Debug bridge",
+    "type": "lldb",
+    "request": "launch",
+    "program": "${workspaceFolder}/target/debug/matrix-vector-bridge",
+    "cwd": "${workspaceFolder}"
+  }]
+}

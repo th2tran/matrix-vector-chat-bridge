@@ -43,13 +43,116 @@ impl BridgeOrigins {
                 event_id TEXT
             );
             CREATE INDEX IF NOT EXISTS matrix_sends_by_room_event
-                ON matrix_sends (room_id, event_id);",
+                ON matrix_sends (room_id, event_id);
+            CREATE TABLE IF NOT EXISTS message_links (
+                room_id TEXT NOT NULL,
+                channel_id TEXT NOT NULL,
+                matrix_event_id TEXT NOT NULL,
+                vector_event_id TEXT NOT NULL,
+                PRIMARY KEY (room_id, channel_id, matrix_event_id),
+                UNIQUE (room_id, channel_id, vector_event_id)
+            );",
         )
         .context("failed to initialize Matrix origin journal")?;
         Ok(Self {
             db: Mutex::new(db),
             send_lock: AsyncMutex::new(()),
         })
+    }
+
+    pub fn record_link(
+        &self,
+        room_id: &str,
+        channel_id: &str,
+        matrix_event_id: &str,
+        vector_event_id: &str,
+    ) -> Result<()> {
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Matrix origin journal lock poisoned"))?;
+        Self::insert_link(&db, room_id, channel_id, matrix_event_id, vector_event_id)
+    }
+
+    fn insert_link(
+        db: &Connection,
+        room_id: &str,
+        channel_id: &str,
+        matrix_event_id: &str,
+        vector_event_id: &str,
+    ) -> Result<()> {
+        db.execute(
+            "INSERT INTO message_links (room_id, channel_id, matrix_event_id, vector_event_id)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (room_id, channel_id, matrix_event_id) DO NOTHING",
+            params![room_id, channel_id, matrix_event_id, vector_event_id],
+        )
+        .context("failed to record bridged message IDs")?;
+        let recorded: String = db.query_row(
+            "SELECT vector_event_id FROM message_links
+             WHERE room_id = ?1 AND channel_id = ?2 AND matrix_event_id = ?3",
+            params![room_id, channel_id, matrix_event_id],
+            |row| row.get(0),
+        )?;
+        if recorded != vector_event_id {
+            bail!("Matrix message mapped to conflicting Vector event IDs");
+        }
+        Ok(())
+    }
+
+    pub fn record_matrix_send(
+        &self,
+        room_id: &str,
+        channel_id: &str,
+        transaction_id: &str,
+        matrix_event_id: &str,
+        vector_event_id: &str,
+    ) -> Result<()> {
+        let mut db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Matrix origin journal lock poisoned"))?;
+        let transaction = db
+            .transaction()
+            .context("failed to start message journal transaction")?;
+        if !Self::update_event(&transaction, room_id, transaction_id, matrix_event_id)? {
+            bail!("Matrix send transaction disappeared from origin journal");
+        }
+        Self::insert_link(
+            &transaction,
+            room_id,
+            channel_id,
+            matrix_event_id,
+            vector_event_id,
+        )?;
+        transaction
+            .commit()
+            .context("failed to commit bridged message IDs")?;
+        Ok(())
+    }
+
+    pub fn linked_matrix(&self, room: &str, channel: &str, vector: &str) -> Result<Option<String>> {
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Matrix origin journal lock poisoned"))?;
+        db.query_row(
+            "SELECT matrix_event_id FROM message_links WHERE room_id = ?1 AND channel_id = ?2 AND vector_event_id = ?3",
+            params![room, channel, vector],
+            |row| row.get(0),
+        ).optional().context("failed to find linked Matrix message")
+    }
+
+    pub fn linked_vector(&self, room: &str, channel: &str, matrix: &str) -> Result<Option<String>> {
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Matrix origin journal lock poisoned"))?;
+        db.query_row(
+            "SELECT vector_event_id FROM message_links WHERE room_id = ?1 AND channel_id = ?2 AND matrix_event_id = ?3",
+            params![room, channel, matrix],
+            |row| row.get(0),
+        ).optional().context("failed to find linked Vector message")
     }
 
     pub fn record_pending(&self, room_id: &str, transaction_id: &str) -> Result<()> {
@@ -75,6 +178,15 @@ impl BridgeOrigins {
             .db
             .lock()
             .map_err(|_| anyhow::anyhow!("Matrix origin journal lock poisoned"))?;
+        Self::update_event(&db, room_id, transaction_id, event_id)
+    }
+
+    fn update_event(
+        db: &Connection,
+        room_id: &str,
+        transaction_id: &str,
+        event_id: &str,
+    ) -> Result<bool> {
         let existing: Option<Option<String>> = db
             .query_row(
                 "SELECT event_id FROM matrix_sends WHERE transaction_id = ?1 AND room_id = ?2",

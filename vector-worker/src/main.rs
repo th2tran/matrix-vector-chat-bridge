@@ -224,8 +224,9 @@ async fn main() -> Result<()> {
         Ok::<(), anyhow::Error>(())
     });
 
+    let listener_events = events_tx.clone();
     let listener = bot.on_event(move |bot, event| {
-        let events_tx = events_tx.clone();
+        let events_tx = listener_events.clone();
         let mapped_channels = mapped_channels.clone();
         async move {
             let event = match event {
@@ -282,8 +283,30 @@ async fn main() -> Result<()> {
                         sender_label(&bot, msg.message.npub.as_deref()),
                         render_message(&bot, &msg.message),
                     );
+                    let reply_to = (!msg.message.replied_to.is_empty()
+                        && msg.message.replied_to.bytes().any(|b| b != b'0'))
+                        .then(|| msg.message.replied_to.clone());
+                    let mut reply_content = msg.message.replied_to_content.clone();
+                    let mut reply_sender = msg.message.replied_to_npub.clone();
+                    if reply_content.is_none() {
+                        if let Some(parent) = &reply_to {
+                            if let Some(original) = bot.message(parent).await.filter(|m| m.chat_id == msg.chat_id) {
+                                reply_content = Some(original.message.content);
+                                reply_sender = original.message.npub;
+                            }
+                        }
+                    }
+                    let reply_quote = reply_content.filter(|s| !s.is_empty()).map(|content| {
+                        match reply_sender.filter(|s| !s.is_empty()) {
+                            Some(sender) => format!("{sender}: {content}"),
+                            None => content,
+                        }
+                    });
                     Some(Event::Message {
                         channel_id: msg.chat_id.clone(),
+                        vector_event_id: msg.message.id.clone(),
+                        reply_to,
+                        reply_quote,
                         sender,
                         text,
                     })
@@ -304,6 +327,8 @@ async fn main() -> Result<()> {
             let Command::Send {
                 community_id,
                 channel_id,
+                matrix_event_id,
+                reply_to,
                 text,
             } = serde_json::from_str(&line).context("invalid bridge command")?;
             if !mappings
@@ -325,8 +350,24 @@ async fn main() -> Result<()> {
                 );
                 continue;
             }
-            if let Err(e) = community.channel(&channel_id).send(&text).await {
-                eprintln!("Failed to send to Vector channel {channel_id}: {e}");
+            let channel = community.channel(&channel_id);
+            let result = match reply_to {
+                Some(parent) => channel.reply(&parent, &text).await,
+                None => channel.send(&text).await,
+            };
+            match result {
+                Ok(vector_event_id) if !vector_event_id.is_empty() => {
+                    events_tx
+                        .send(Event::Sent {
+                            channel_id,
+                            matrix_event_id,
+                            vector_event_id,
+                        })
+                        .await
+                        .context("Vector bridge event channel closed")?;
+                }
+                Ok(_) => eprintln!("Vector returned an empty message ID for channel {channel_id}"),
+                Err(e) => eprintln!("Failed to send to Vector channel {channel_id}: {e}"),
             }
         }
         bail!("Matrix bridge input closed")

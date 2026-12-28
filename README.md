@@ -29,6 +29,32 @@ For development, install `cargo-watch` with `cargo install cargo-watch`, then ru
 `cargo watch -x run` to rebuild and restart on source changes. Stop any existing
 bridge instance first; only one instance should use the Matrix store.
 
+### Debugging in Visual Studio Code
+
+1. Stop any running bridge or `cargo watch` session. Only one instance should
+   use the Matrix store.
+2. Install the **CodeLLDB** extension and run `cargo build` from the project
+   root. This also builds the Vector worker.
+3. Create `.vscode/launch.json`:
+
+   ```json
+   {
+     "version": "0.2.0",
+     "configurations": [{
+       "name": "Debug bridge",
+       "type": "lldb",
+       "request": "launch",
+       "program": "${workspaceFolder}/target/debug/matrix-vector-bridge",
+       "cwd": "${workspaceFolder}"
+     }]
+   }
+   ```
+
+   On Windows, append `.exe` to the program path.
+4. Set a breakpoint in `src/main.rs`, press **F5**, and reproduce the issue.
+   Inspect values in the Variables panel. This configuration debugs the Matrix
+   bridge process, not the separate Vector worker.
+
 ### Mapping rooms to channels
 
 Edit `bridge-mappings.json`, a JSON array of mappings. Set
@@ -94,6 +120,14 @@ with the store and run only one bridge instance per store. If a Matrix send
 fails with an uncertain outcome and its echo cannot be identified, the bridge
 logs a warning and does not forward ambiguous messages from its own account in
 that room until the send is resolved.
+
+Replies to successfully bridged text messages use native reply relationships on
+both platforms. Message ID mappings are kept in the same journal across
+restarts and are scoped to each mapped room and channel. A reply may wait up to
+30 seconds for an in-flight parent to be bridged. If its parent has no mapping
+(for example, because it predates the bridge), the reply is sent without a
+native relationship, with a plain-text quote if the original text is available;
+the bridge logs a warning. Failed sends are not retried.
 
 Stores created before session persistence do not contain this session file and
 cannot automatically recover their original device session. If login fails with
