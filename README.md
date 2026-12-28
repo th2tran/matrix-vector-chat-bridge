@@ -1,8 +1,8 @@
 # Matrix-Vector Chat Bridge
 
-Bidirectionally bridge text messages between Matrix rooms and Vector Concord
-community channels. Multiple one-to-one room/channel mappings are supported.
-Vector direct messages, edits, and voice channels are not bridged.
+Bidirectionally bridge text messages and text edits between Matrix rooms and
+Vector Concord community channels. Multiple one-to-one room/channel mappings
+are supported. Vector direct messages and voice channels are not bridged.
 
 The bridge uses the Matrix SDK and Vector's official SDK in separate processes:
 their current SQLite dependencies cannot be linked into one process. Both keep
@@ -139,6 +139,12 @@ The Vector SDK cannot send empty files; those are reported as unavailable.
 Matrix media downloads use the authenticated media endpoint and do not follow
 redirects. Files are re-uploaded to the destination service; keep both
 audiences authorized to receive them.
+
+Text edits and media-caption edits are bridged in both directions. Editing a
+bridged message changes the original message rather than sending a second
+message. Attachment changes, attachment replacement, and adding or removing
+attachments are not bridged. Edits to unmapped or pre-bridge messages are
+ignored. Edits sent through the bridge account are ignored to prevent loops.
 
 Standard emoji reactions to bridged messages are forwarded in both directions.
 They appear under the bridge account rather than the original reactor, and

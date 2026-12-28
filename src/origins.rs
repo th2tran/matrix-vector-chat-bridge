@@ -60,6 +60,17 @@ impl BridgeOrigins {
                 matrix_event_id TEXT NOT NULL,
                 PRIMARY KEY (room_id, channel_id, vector_event_id, part),
                 UNIQUE (room_id, channel_id, matrix_event_id)
+            );
+            CREATE TABLE IF NOT EXISTS matrix_edit_events (
+                room_id TEXT NOT NULL,
+                event_id TEXT NOT NULL,
+                PRIMARY KEY (room_id, event_id)
+            );
+            CREATE TABLE IF NOT EXISTS vector_edit_events (
+                channel_id TEXT NOT NULL,
+                vector_event_id TEXT NOT NULL,
+                edited_at INTEGER NOT NULL,
+                PRIMARY KEY (channel_id, vector_event_id, edited_at)
             );",
         )
         .context("failed to initialize Matrix origin journal")?;
@@ -219,6 +230,37 @@ impl BridgeOrigins {
             "SELECT matrix_event_id FROM vector_attachment_parts WHERE room_id = ?1 AND channel_id = ?2 AND vector_event_id = ?3 AND part = ?4",
             params![room, channel, vector, part], |row| row.get(0),
         ).optional().context("failed to find Vector attachment part")
+    }
+
+    pub fn record_matrix_edit(&self, room_id: &str, event_id: &str) -> Result<bool> {
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Matrix origin journal lock poisoned"))?;
+        let inserted = db.execute(
+            "INSERT OR IGNORE INTO matrix_edit_events (room_id, event_id) VALUES (?1, ?2)",
+            params![room_id, event_id],
+        )?;
+        Ok(inserted != 0)
+    }
+
+    pub fn record_vector_edit(
+        &self,
+        channel_id: &str,
+        vector_event_id: &str,
+        edited_at: u64,
+    ) -> Result<bool> {
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Matrix origin journal lock poisoned"))?;
+        let edited_at = i64::try_from(edited_at)
+            .map_err(|_| anyhow::anyhow!("Vector edit timestamp is outside SQLite range"))?;
+        let inserted = db.execute(
+            "INSERT OR IGNORE INTO vector_edit_events (channel_id, vector_event_id, edited_at) VALUES (?1, ?2, ?3)",
+            params![channel_id, vector_event_id, edited_at],
+        )?;
+        Ok(inserted != 0)
     }
 
     pub fn record_pending(&self, room_id: &str, transaction_id: &str) -> Result<()> {

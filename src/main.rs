@@ -20,6 +20,7 @@ use matrix_sdk::{
     Client as MatrixClient, Room,
     authentication::matrix::MatrixSession,
     config::SyncSettings,
+    room::edit::EditedContent,
     ruma::{
         EventId, OwnedEventId, OwnedRoomId, TransactionId,
         events::{
@@ -30,7 +31,8 @@ use matrix_sdk::{
                 MediaSource,
                 message::{
                     FormattedBody, MessageFormat, MessageType, OriginalSyncRoomMessageEvent,
-                    Relation, RoomMessageEventContent, sanitize::remove_plain_reply_fallback,
+                    Relation, RoomMessageEventContent, RoomMessageEventContentWithoutRelation,
+                    sanitize::remove_plain_reply_fallback,
                 },
                 redaction::OriginalSyncRoomRedactionEvent,
             },
@@ -572,6 +574,84 @@ async fn forward_vector_message(
     Ok(())
 }
 
+async fn forward_vector_edit(
+    client: MatrixClient,
+    origins: Arc<BridgeOrigins>,
+    room_id: OwnedRoomId,
+    channel_id: String,
+    vector_event_id: String,
+    sender: String,
+    text: String,
+) -> Result<()> {
+    if vector_event_id.is_empty() {
+        bail!("Vector edit has no event ID");
+    }
+    let Some(room) = client.get_room(&room_id) else {
+        warn!("Bot is not currently joined to Matrix room {room_id}");
+        return Ok(());
+    };
+    let target = wait_for_link(
+        || origins.linked_matrix(room_id.as_str(), &channel_id, &vector_event_id),
+        REPLY_LINK_WAIT,
+    )
+    .await?;
+    let Some(target) = target else {
+        warn!(
+            "No bridged Matrix message found for Vector edit target {vector_event_id} in channel {channel_id}"
+        );
+        return Ok(());
+    };
+    let target_id: OwnedEventId = target
+        .as_str()
+        .try_into()
+        .context("invalid Matrix edit target")?;
+    let body = if text.is_empty() {
+        format!("[{sender}]")
+    } else {
+        format!("[{sender}]: {text}")
+    };
+
+    let media_caption = EditedContent::MediaCaption {
+        caption: Some(body.clone()),
+        formatted_caption: None,
+        mentions: None,
+    };
+    let edit = match room.make_edit_event(&target_id, media_caption).await {
+        Ok(edit) => edit,
+        Err(error) => {
+            if matches!(
+                error,
+                matrix_sdk::room::edit::EditError::IncompatibleEditType { .. }
+            ) {
+                let new_content = RoomMessageEventContentWithoutRelation::text_plain(body);
+                room.make_edit_event(&target_id, EditedContent::RoomMessage(new_content))
+                    .await
+                    .context("cannot create Matrix text edit")?
+            } else {
+                bail!("cannot create Matrix edit for {target}: {error}");
+            }
+        }
+    };
+
+    let _send_guard = origins.send_lock.lock().await;
+    let transaction_id = TransactionId::new();
+    origins.record_pending(room_id.as_str(), transaction_id.as_str())?;
+    let outcome = room
+        .send(edit)
+        .with_transaction_id(transaction_id.clone())
+        .await
+        .map(|result| result.response.event_id);
+    match outcome {
+        Ok(event_id) => {
+            origins.record_event(room_id.as_str(), transaction_id.as_str(), event_id.as_str())?;
+        }
+        Err(error) => error!(
+            "Failed to edit Matrix event {target} in room {room_id}; delivery is uncertain: {error}"
+        ),
+    }
+    Ok(())
+}
+
 #[derive(Serialize, Deserialize)]
 struct StoredMatrixSession {
     homeserver: String,
@@ -936,6 +1016,44 @@ async fn run() -> Result<()> {
                         warn!("Ignoring Vector message from unmapped channel {channel_id}");
                     }
                 }
+                Event::Edit {
+                    channel_id,
+                    vector_event_id,
+                    sender,
+                    text,
+                    edited_at,
+                } => {
+                    if let Some(room_id) = receiver_routes.to_matrix.get(&channel_id) {
+                        match sender_origins.record_vector_edit(
+                            &channel_id,
+                            &vector_event_id,
+                            edited_at,
+                        ) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                warn!(
+                                    "Ignoring duplicate Vector edit {vector_event_id} in channel {channel_id}"
+                                );
+                                continue;
+                            }
+                            Err(error) => {
+                                error!("Failed to record Vector edit {vector_event_id}: {error:#}");
+                                continue;
+                            }
+                        }
+                        forwarding.spawn(forward_vector_edit(
+                            matrix_sender.clone(),
+                            sender_origins.clone(),
+                            room_id.clone(),
+                            channel_id,
+                            vector_event_id,
+                            sender,
+                            text,
+                        ));
+                    } else {
+                        warn!("Ignoring Vector edit from unmapped channel {channel_id}");
+                    }
+                }
                 Event::Sent {
                     channel_id,
                     matrix_event_id,
@@ -1106,6 +1224,99 @@ async fn run() -> Result<()> {
         let matrix_transfers = matrix_transfers.clone();
         async move {
             tokio::spawn(async move {
+            if let Some(Relation::Replacement(replacement)) = ev.content.relates_to.as_ref() {
+                let Some((community_id, channel_id)) = routes.to_vector.get(room.room_id()) else {
+                    return;
+                };
+                let origin = origins
+                    .classify(
+                        ev.sender == own_id,
+                        room.room_id().as_str(),
+                        ev.unsigned.transaction_id.as_deref().map(|id| id.as_str()),
+                        ev.event_id.as_str(),
+                    )
+                    .await;
+                match origin {
+                    Ok(EventOrigin::Bridge) => return,
+                    Ok(EventOrigin::Uncertain) => {
+                        warn!(
+                            "Not forwarding Matrix edit {} in {}: an earlier bridge send has an unresolved outcome",
+                            ev.event_id,
+                            room.room_id()
+                        );
+                        return;
+                    }
+                    Ok(EventOrigin::Forward) => {}
+                    Err(error) => {
+                        error!("Failed to determine Matrix edit origin: {error:#}");
+                        return;
+                    }
+                }
+                match origins.record_matrix_edit(room.room_id().as_str(), ev.event_id.as_str()) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        warn!(
+                            "Ignoring duplicate Matrix edit {} in {}",
+                            ev.event_id,
+                            room.room_id()
+                        );
+                        return;
+                    }
+                    Err(error) => {
+                        error!("Failed to record Matrix edit {}: {error:#}", ev.event_id);
+                        return;
+                    }
+                }
+                let target = replacement.event_id.as_str();
+                let vector_event_id = match wait_for_link(
+                    || origins.linked_vector(room.room_id().as_str(), channel_id, target),
+                    REPLY_LINK_WAIT,
+                )
+                .await
+                {
+                    Ok(Some(link)) => link,
+                    Ok(None) => {
+                        warn!(
+                            "No bridged Vector message found for Matrix edit target {target} in {}",
+                            room.room_id()
+                        );
+                        return;
+                    }
+                    Err(error) => {
+                        error!("Failed to resolve Matrix edit target {target}: {error:#}");
+                        return;
+                    }
+                };
+                let (body, formatted) = match &replacement.new_content.msgtype {
+                    MessageType::Text(text) => (
+                        text.body.clone(),
+                        text.formatted.clone(),
+                    ),
+                    _ => match media::matrix_attachment(&replacement.new_content.msgtype) {
+                        Some(file) => (
+                            file.caption.clone().unwrap_or_default(),
+                            file.formatted.clone(),
+                        ),
+                        None => return,
+                    },
+                };
+                let custom_emoji = matrix_custom_emoji(formatted.as_ref());
+                let text = format!(
+                    "[{}]: {}",
+                    ev.sender.localpart(),
+                    emoji::convert_shortcodes(&body, &custom_emoji)
+                );
+                let command = Command::Edit {
+                    community_id: community_id.clone(),
+                    channel_id: channel_id.clone(),
+                    vector_event_id,
+                    text,
+                };
+                if let Err(error) = tx.send(command).await {
+                    error!("Failed to queue Matrix-to-Vector edit: {error}");
+                }
+                return;
+            }
             let reply_to = matrix_reply_target(&ev.content).map(ToOwned::to_owned);
             if let Some((community_id, channel_id)) = routes.to_vector.get(room.room_id()) {
                 let attachment = media::matrix_attachment(&ev.content.msgtype);

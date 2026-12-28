@@ -449,6 +449,26 @@ async fn main() -> Result<()> {
                         }
                     }
                 }
+                BotEvent::Edit { chat_id, message, at } => {
+                    if !mapped_channels.contains_key(&chat_id)
+                        || message.unauthorized
+                        || message.mine
+                    {
+                        None
+                    } else {
+                        let (sender, text) = tokio::join!(
+                            sender_label(&bot, message.npub.as_deref()),
+                            render_message(&bot, &message),
+                        );
+                        Some(Event::Edit {
+                            channel_id: chat_id,
+                            vector_event_id: message.id,
+                            sender,
+                            text,
+                            edited_at: at,
+                        })
+                    }
+                }
                 BotEvent::ReactionRemoved { chat_id, message, reaction_id, by, .. }
                     if mapped_channels.contains_key(&chat_id)
                         && !message.unauthorized
@@ -476,6 +496,41 @@ async fn main() -> Result<()> {
         let mut lines = BufReader::new(tokio::io::stdin()).lines();
         while let Some(line) = lines.next_line().await? {
             let command: Command = serde_json::from_str(&line).context("invalid bridge command")?;
+            if let Command::Edit {
+                community_id,
+                channel_id,
+                vector_event_id,
+                text,
+            } = command
+            {
+                if !mappings
+                    .iter()
+                    .any(|m| m.community_id == community_id && m.channel_id == channel_id)
+                {
+                    bail!("refusing to edit in an unmapped Vector channel");
+                }
+                let community = bot.community(&community_id);
+                let channels = community
+                    .channel_infos()
+                    .context("cannot read Vector community")?;
+                if !channels
+                    .iter()
+                    .any(|c| c.channel_id == channel_id && c.view == "chat")
+                {
+                    eprintln!(
+                        "Vector channel {channel_id} is not a text channel in community {community_id}"
+                    );
+                    continue;
+                }
+                if let Err(error) = community
+                    .channel(&channel_id)
+                    .edit(&vector_event_id, &text)
+                    .await
+                {
+                    eprintln!("Failed to edit Vector message {vector_event_id}: {error}");
+                }
+                continue;
+            }
             if let Command::React {
                 community_id,
                 channel_id,

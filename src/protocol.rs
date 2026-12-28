@@ -104,6 +104,12 @@ pub enum Command {
         text: String,
         attachment: Option<Attachment>,
     },
+    Edit {
+        community_id: String,
+        channel_id: String,
+        vector_event_id: String,
+        text: String,
+    },
     React {
         community_id: String,
         channel_id: String,
@@ -129,6 +135,13 @@ pub enum Event {
         part: usize,
         part_count: usize,
     },
+    Edit {
+        channel_id: String,
+        vector_event_id: String,
+        sender: String,
+        text: String,
+        edited_at: u64,
+    },
     Sent {
         channel_id: String,
         matrix_event_id: String,
@@ -151,6 +164,50 @@ pub enum Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edit_commands_and_events_preserve_targets_and_timestamps() {
+        let command = Command::Edit {
+            community_id: "community".into(),
+            channel_id: "channel".into(),
+            vector_event_id: "vector-original".into(),
+            text: "[alice]: edited".into(),
+        };
+        let json = serde_json::to_string(&command).unwrap();
+        match serde_json::from_str(&json).unwrap() {
+            Command::Edit {
+                vector_event_id,
+                text,
+                ..
+            } => {
+                assert_eq!(vector_event_id, "vector-original");
+                assert_eq!(text, "[alice]: edited");
+            }
+            _ => panic!("expected edit command"),
+        }
+
+        let event = Event::Edit {
+            channel_id: "channel".into(),
+            vector_event_id: "vector-original".into(),
+            sender: "alice (npub1example)".into(),
+            text: "edited".into(),
+            edited_at: 1234,
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        match serde_json::from_str(&json).unwrap() {
+            Event::Edit {
+                vector_event_id,
+                text,
+                edited_at,
+                ..
+            } => {
+                assert_eq!(vector_event_id, "vector-original");
+                assert_eq!(text, "edited");
+                assert_eq!(edited_at, 1234);
+            }
+            _ => panic!("expected edit event"),
+        }
+    }
 
     #[test]
     fn attachment_limit_uses_mib_and_rejects_invalid_values() {
