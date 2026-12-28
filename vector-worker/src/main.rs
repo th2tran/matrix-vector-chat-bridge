@@ -168,6 +168,47 @@ where
     Ok(())
 }
 
+async fn set_reaction(
+    bot: &VectorBot,
+    mappings: &[Mapping],
+    community_id: &str,
+    channel_id: &str,
+    target: &str,
+    emoji: &str,
+    remove: bool,
+) -> Result<bool> {
+    if !mappings
+        .iter()
+        .any(|m| m.community_id == community_id && m.channel_id == channel_id)
+    {
+        bail!("refusing to react in an unmapped Vector channel");
+    }
+    let message = bot
+        .message(target)
+        .await
+        .context("Vector reaction target is unavailable")?;
+    if message.chat_id != channel_id || message.message.unauthorized {
+        bail!("Vector reaction target is not an authorized message in the mapped channel");
+    }
+    let channel = bot.community(community_id).channel(channel_id);
+    if remove {
+        if !channel.unreact(target, emoji).await? {
+            bail!("Vector reaction was not found locally; removal could not be confirmed");
+        }
+        return Ok(true);
+    }
+    if message
+        .message
+        .reactions
+        .iter()
+        .any(|r| r.author_id == bot.npub() && r.emoji == emoji)
+    {
+        return Ok(false);
+    }
+    channel.react(target, emoji).await?;
+    Ok(true)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let max_attachment_size = protocol::read_max_attachment_size()?;
@@ -384,6 +425,43 @@ async fn main() -> Result<()> {
                         None
                     }
                 }
+                BotEvent::Reaction { chat_id, message, reaction, .. }
+                    if mapped_channels.contains_key(&chat_id)
+                        && !message.unauthorized
+                        && reaction.author_id != bot.npub()
+                        && reaction.emoji_url.is_none() =>
+                {
+                    if reaction.reference_id != message.id {
+                        eprintln!("Ignoring Vector reaction with a mismatched target in {chat_id}");
+                        return;
+                    }
+                    match emoji::reaction(&reaction.emoji) {
+                        Some(emoji) => Some(Event::Reaction {
+                            channel_id: chat_id,
+                            reaction_id: reaction.id,
+                            target: message.id,
+                            emoji,
+                            removed: false,
+                        }),
+                        None => {
+                            eprintln!("Ignoring unsupported Vector reaction in {chat_id}");
+                            None
+                        }
+                    }
+                }
+                BotEvent::ReactionRemoved { chat_id, message, reaction_id, by, .. }
+                    if mapped_channels.contains_key(&chat_id)
+                        && !message.unauthorized
+                        && by != bot.npub() =>
+                {
+                    Some(Event::Reaction {
+                        channel_id: chat_id,
+                        reaction_id,
+                        target: message.id,
+                        emoji: String::new(),
+                        removed: true,
+                    })
+                }
                 _ => None,
             };
             if let Some(event) = event {
@@ -397,6 +475,40 @@ async fn main() -> Result<()> {
     let commands = async {
         let mut lines = BufReader::new(tokio::io::stdin()).lines();
         while let Some(line) = lines.next_line().await? {
+            let command: Command = serde_json::from_str(&line).context("invalid bridge command")?;
+            if let Command::React {
+                community_id,
+                channel_id,
+                request_id,
+                target,
+                emoji,
+                remove,
+            } = command
+            {
+                let result = set_reaction(
+                    &bot,
+                    &mappings,
+                    &community_id,
+                    &channel_id,
+                    &target,
+                    &emoji,
+                    remove,
+                )
+                .await;
+                let (owned, error) = match result {
+                    Ok(owned) => (Some(owned), None),
+                    Err(error) => (None, Some(format!("{error:#}"))),
+                };
+                events_tx
+                    .send(Event::ReactionResult {
+                        request_id,
+                        owned,
+                        error,
+                    })
+                    .await
+                    .context("Vector bridge event channel closed")?;
+                continue;
+            }
             let Command::Send {
                 community_id,
                 channel_id,
@@ -404,7 +516,10 @@ async fn main() -> Result<()> {
                 reply_to,
                 text,
                 attachment,
-            } = serde_json::from_str(&line).context("invalid bridge command")?;
+            } = command
+            else {
+                unreachable!("reaction commands are handled above")
+            };
             if !mappings
                 .iter()
                 .any(|m| m.community_id == community_id && m.channel_id == channel_id)

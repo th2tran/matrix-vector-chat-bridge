@@ -2,6 +2,7 @@ mod emoji;
 mod media;
 mod origins;
 mod protocol;
+mod reactions;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -9,7 +10,7 @@ use std::{
     io::{Cursor, ErrorKind, Write},
     path::Path,
     process::Stdio,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -23,13 +24,15 @@ use matrix_sdk::{
         EventId, OwnedEventId, OwnedRoomId, TransactionId,
         events::{
             AnySyncMessageLikeEvent, AnySyncTimelineEvent, SyncMessageLikeEvent,
-            relation::Reply as MatrixReply,
+            reaction::{OriginalSyncReactionEvent, ReactionEventContent},
+            relation::{Annotation, Reply as MatrixReply},
             room::{
                 MediaSource,
                 message::{
                     FormattedBody, MessageFormat, MessageType, OriginalSyncRoomMessageEvent,
                     Relation, RoomMessageEventContent, sanitize::remove_plain_reply_fallback,
                 },
+                redaction::OriginalSyncRoomRedactionEvent,
             },
         },
     },
@@ -37,6 +40,7 @@ use matrix_sdk::{
 use nostr_sdk::prelude::{Keys, ToBech32};
 use origins::{BridgeOrigins, EventOrigin};
 use protocol::{Attachment, Command, Event, Mapping, PREFIX};
+use reactions::{Reactions, Slot};
 use ruma_html::{Html, NodeData};
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -51,6 +55,216 @@ use tracing_subscriber::fmt::writer::MakeWriterExt;
 struct Routes {
     to_vector: HashMap<OwnedRoomId, (String, String)>,
     to_matrix: HashMap<String, OwnedRoomId>,
+}
+
+type ReactionReply = (Option<bool>, Option<String>);
+
+struct ReactionBridge {
+    origins: Arc<BridgeOrigins>,
+    journal: Reactions,
+    commands: mpsc::Sender<Command>,
+    pending: Mutex<HashMap<String, oneshot::Sender<ReactionReply>>>,
+}
+
+impl ReactionBridge {
+    async fn vector_reaction(
+        &self,
+        community: &str,
+        channel: &str,
+        target: &str,
+        emoji: &str,
+        remove: bool,
+    ) -> Result<bool> {
+        let request_id = TransactionId::new().to_string();
+        let (sender, receiver) = oneshot::channel();
+        self.pending
+            .lock()
+            .map_err(|_| anyhow::anyhow!("reaction reply lock poisoned"))?
+            .insert(request_id.clone(), sender);
+        let command = Command::React {
+            community_id: community.into(),
+            channel_id: channel.into(),
+            request_id: request_id.clone(),
+            target: target.into(),
+            emoji: emoji.into(),
+            remove,
+        };
+        let result = async {
+            self.commands
+                .send(command)
+                .await
+                .context("Vector command queue closed")?;
+            let (owned, error) = tokio::time::timeout(Duration::from_secs(240), receiver)
+                .await
+                .context("Vector reaction request timed out; delivery is uncertain")?
+                .context("Vector reaction acknowledgement dropped")?;
+            match (owned, error) {
+                (Some(owned), None) => Ok(owned),
+                (None, Some(error)) => bail!("Vector reaction failed: {error}"),
+                _ => bail!("invalid Vector reaction acknowledgement"),
+            }
+        }
+        .await;
+        self.pending
+            .lock()
+            .map_err(|_| anyhow::anyhow!("reaction reply lock poisoned"))?
+            .remove(&request_id);
+        result
+    }
+
+    fn acknowledge(
+        &self,
+        request_id: &str,
+        owned: Option<bool>,
+        error: Option<String>,
+    ) -> Result<()> {
+        if let Some(sender) = self
+            .pending
+            .lock()
+            .map_err(|_| anyhow::anyhow!("reaction reply lock poisoned"))?
+            .remove(request_id)
+        {
+            let _ = sender.send((owned, error));
+        } else {
+            warn!("Received an unexpected or late Vector reaction acknowledgement");
+        }
+        Ok(())
+    }
+
+    async fn add(
+        &self,
+        side: &str,
+        room: &Room,
+        community: &str,
+        channel: &str,
+        source: &str,
+        parent: &str,
+        emoji: &str,
+    ) -> Result<()> {
+        if source.is_empty() || parent.is_empty() {
+            bail!("reaction has an empty source or target ID");
+        }
+        let room_id = room.room_id().as_str();
+        let target = wait_for_link(
+            || {
+                if side == "matrix" {
+                    self.origins.linked_vector(room_id, channel, parent)
+                } else {
+                    self.origins.linked_matrix(room_id, channel, parent)
+                }
+            },
+            REPLY_LINK_WAIT,
+        )
+        .await?;
+        let Some(target) = target else {
+            warn!("No bridged message found for {side} reaction target {parent}");
+            return Ok(());
+        };
+        let _guard = self.journal.lock.lock().await;
+        if !self
+            .journal
+            .add_input(side, room_id, channel, source, &target, emoji)?
+        {
+            return Ok(());
+        }
+        if self
+            .journal
+            .slot(side, room_id, channel, &target, emoji)?
+            .is_some()
+        {
+            return Ok(());
+        }
+        let (output_id, owned) = if side == "matrix" {
+            (
+                None,
+                self.vector_reaction(community, channel, &target, emoji, false)
+                    .await?,
+            )
+        } else {
+            let target_id: OwnedEventId = target
+                .as_str()
+                .try_into()
+                .context("invalid Matrix reaction target")?;
+            let _send_guard = self.origins.send_lock.lock().await;
+            let txn = TransactionId::new();
+            self.origins.record_pending(room_id, txn.as_str())?;
+            let event_id = room
+                .send(ReactionEventContent::new(Annotation::new(
+                    target_id,
+                    emoji.to_owned(),
+                )))
+                .with_transaction_id(txn.clone())
+                .await
+                .context("Matrix reaction send failed; delivery is uncertain")?
+                .response
+                .event_id;
+            if !self
+                .origins
+                .record_event(room_id, txn.as_str(), event_id.as_str())?
+            {
+                bail!("Matrix reaction send disappeared from origin journal");
+            }
+            (Some(event_id.to_string()), true)
+        };
+        self.journal.save_slot(
+            side,
+            room_id,
+            channel,
+            &Slot {
+                target,
+                emoji: emoji.into(),
+                output_id,
+                owned,
+            },
+        )?;
+        Ok(())
+    }
+
+    async fn remove(
+        &self,
+        side: &str,
+        room: &Room,
+        community: &str,
+        channel: &str,
+        source: &str,
+    ) -> Result<()> {
+        let room_id = room.room_id().as_str();
+        let _guard = self.journal.lock.lock().await;
+        let Some((target, emoji)) = self.journal.remove_input(side, room_id, channel, source)?
+        else {
+            return Ok(());
+        };
+        if self
+            .journal
+            .count(side, room_id, channel, &target, &emoji)?
+            != 0
+        {
+            return Ok(());
+        }
+        let Some(slot) = self.journal.slot(side, room_id, channel, &target, &emoji)? else {
+            return Ok(());
+        };
+        if slot.owned {
+            if side == "matrix" {
+                self.vector_reaction(community, channel, &target, &emoji, true)
+                    .await?;
+            } else {
+                let id = slot
+                    .output_id
+                    .context("missing bridged Matrix reaction ID")?;
+                let id: OwnedEventId = id
+                    .as_str()
+                    .try_into()
+                    .context("invalid bridged Matrix reaction ID")?;
+                room.redact(&id, None, None)
+                    .await
+                    .context("failed to remove Matrix reaction")?;
+            }
+        }
+        self.journal
+            .delete_slot(side, room_id, channel, &target, &emoji)?;
+        Ok(())
+    }
 }
 
 fn sequence_attachment(
@@ -625,11 +839,18 @@ async fn run() -> Result<()> {
         }
         bail!("Vector command queue closed")
     });
+    let reaction_bridge = Arc::new(ReactionBridge {
+        origins: origins.clone(),
+        journal: Reactions::open(&Path::new(&store_path).join(".bridge-origins.sqlite3"))?,
+        commands: tx.clone(),
+        pending: Mutex::new(HashMap::new()),
+    });
 
     let receiver_routes = routes.clone();
     let matrix_sender = matrix_client.clone();
     let sender_origins = origins.clone();
     let vector_transfers = Arc::new(Semaphore::new(2));
+    let receiver_reactions = reaction_bridge.clone();
     let (ready_tx, ready_rx) = oneshot::channel();
     let mut reader = tokio::spawn(async move {
         let mut lines = BufReader::new(stdout).lines();
@@ -734,6 +955,57 @@ async fn run() -> Result<()> {
                         &vector_event_id,
                     )?;
                 }
+                Event::Reaction {
+                    channel_id,
+                    reaction_id,
+                    target,
+                    emoji,
+                    removed,
+                } => {
+                    let Some(room_id) = receiver_routes.to_matrix.get(&channel_id) else {
+                        warn!("Ignoring Vector reaction from unmapped channel {channel_id}");
+                        continue;
+                    };
+                    let Some(room) = matrix_sender.get_room(room_id) else {
+                        warn!("Bot is not currently joined to Matrix room {room_id}");
+                        continue;
+                    };
+                    let Some((community, _)) = receiver_routes.to_vector.get(room_id) else {
+                        bail!("mapped Matrix room has no Vector route");
+                    };
+                    let community = community.clone();
+                    let bridge = receiver_reactions.clone();
+                    forwarding.spawn(async move {
+                        let result = if removed {
+                            bridge
+                                .remove("vector", &room, &community, &channel_id, &reaction_id)
+                                .await
+                        } else {
+                            bridge
+                                .add(
+                                    "vector",
+                                    &room,
+                                    &community,
+                                    &channel_id,
+                                    &reaction_id,
+                                    &target,
+                                    &emoji,
+                                )
+                                .await
+                        };
+                        if let Err(error) = result {
+                            error!("Failed to bridge Vector reaction: {error:#}");
+                        }
+                        Ok::<(), anyhow::Error>(())
+                    });
+                }
+                Event::ReactionResult {
+                    request_id,
+                    owned,
+                    error,
+                } => {
+                    receiver_reactions.acknowledge(&request_id, owned, error)?;
+                }
             }
         }
     });
@@ -741,6 +1013,87 @@ async fn run() -> Result<()> {
         .await
         .context("timed out waiting for Vector subscriptions")?
         .context("Vector worker stopped before becoming ready")?;
+
+    let reaction_routes = routes.clone();
+    let reaction_handler = reaction_bridge.clone();
+    let reaction_own_id = own_matrix_id.clone();
+    matrix_client.add_event_handler(move |ev: OriginalSyncReactionEvent, room: Room| {
+        let routes = reaction_routes.clone();
+        let bridge = reaction_handler.clone();
+        let own_id = reaction_own_id.clone();
+        async move {
+            tokio::spawn(async move {
+                let Some((community, channel)) = routes.to_vector.get(room.room_id()) else {
+                    return;
+                };
+                let Some(emoji) = emoji::reaction(&ev.content.relates_to.key) else {
+                    warn!("Ignoring unsupported Matrix reaction in {}", room.room_id());
+                    return;
+                };
+                match bridge
+                    .origins
+                    .classify(
+                        ev.sender == own_id,
+                        room.room_id().as_str(),
+                        ev.unsigned.transaction_id.as_deref().map(|id| id.as_str()),
+                        ev.event_id.as_str(),
+                    )
+                    .await
+                {
+                    Ok(EventOrigin::Forward) => {}
+                    Ok(EventOrigin::Bridge) => return,
+                    Ok(EventOrigin::Uncertain) => {
+                        warn!(
+                            "Not forwarding Matrix reaction {} because a bridge send is unresolved",
+                            ev.event_id
+                        );
+                        return;
+                    }
+                    Err(error) => {
+                        error!("Failed to determine Matrix reaction origin: {error:#}");
+                        return;
+                    }
+                }
+                if let Err(error) = bridge
+                    .add(
+                        "matrix",
+                        &room,
+                        community,
+                        channel,
+                        ev.event_id.as_str(),
+                        ev.content.relates_to.event_id.as_str(),
+                        &emoji,
+                    )
+                    .await
+                {
+                    error!("Failed to bridge Matrix reaction: {error:#}");
+                }
+            });
+        }
+    });
+
+    let redaction_routes = routes.clone();
+    let redaction_handler = reaction_bridge.clone();
+    matrix_client.add_event_handler(move |ev: OriginalSyncRoomRedactionEvent, room: Room| {
+        let routes = redaction_routes.clone();
+        let bridge = redaction_handler.clone();
+        async move {
+            tokio::spawn(async move {
+                let Some((community, channel)) = routes.to_vector.get(room.room_id()) else {
+                    return;
+                };
+                let Some(target) = ev.content.redacts.as_ref().or(ev.redacts.as_ref()) else {
+                    return;
+                };
+                if let Err(error) = bridge
+                    .remove("matrix", &room, community, channel, target.as_str())
+                    .await
+                {
+                    error!("Failed to bridge Matrix reaction removal: {error:#}");
+                }
+            });
+        }
+    });
 
     let handler_routes = routes.clone();
     let matrix_transfers = Arc::new(Semaphore::new(2));
@@ -886,10 +1239,12 @@ async fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use matrix_sdk::ruma::api::{MatrixVersion, client::room::create_room};
     use std::{
         path::PathBuf,
         time::{SystemTime, UNIX_EPOCH},
     };
+    use tokio::{io::AsyncReadExt, net::TcpListener};
 
     struct TestDir(PathBuf);
 
@@ -919,6 +1274,225 @@ mod tests {
             r#"{"user_id":"@bridge:example.org","device_id":"TESTDEVICE","access_token":"test-token"}"#,
         )
         .unwrap()
+    }
+
+    async fn test_reaction_room() -> (
+        Room,
+        mpsc::UnboundedReceiver<String>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (requests, received) = mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                let mut buffer = [0; 4096];
+                let header_end = loop {
+                    let n = stream.read(&mut buffer).await.unwrap();
+                    assert_ne!(n, 0);
+                    bytes.extend_from_slice(&buffer[..n]);
+                    if let Some(index) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break index + 4;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&bytes[..header_end]);
+                let length: usize = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.split_once(':').and_then(|(name, value)| {
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse().unwrap())
+                        })
+                    })
+                    .unwrap_or(0);
+                while bytes.len() < header_end + length {
+                    let n = stream.read(&mut buffer).await.unwrap();
+                    assert_ne!(n, 0);
+                    bytes.extend_from_slice(&buffer[..n]);
+                }
+                let request = String::from_utf8(bytes).unwrap();
+                let body = if request.starts_with("POST /_matrix/client/v3/createRoom") {
+                    r#"{"room_id":"!room:example.org"}"#
+                } else {
+                    r#"{"event_id":"$bridged-reaction"}"#
+                };
+                if request.contains("/createRoom")
+                    || request.contains("/send/m.reaction/")
+                    || request.contains("/redact/")
+                {
+                    requests.send(request).unwrap();
+                }
+                stream.write_all(format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ).as_bytes()).await.unwrap();
+            }
+        });
+        let client = MatrixClient::builder()
+            .homeserver_url(format!("http://{address}"))
+            .server_versions([MatrixVersion::V1_11])
+            .build()
+            .await
+            .unwrap();
+        client.restore_session(test_session()).await.unwrap();
+        let room = client
+            .create_room(create_room::v3::Request::new())
+            .await
+            .unwrap();
+        (room, received, server)
+    }
+
+    #[tokio::test]
+    async fn reactions_aggregate_and_preserve_preexisting_vector_reactions() {
+        let (room, mut requests, server) = test_reaction_room().await;
+        requests.recv().await.unwrap();
+        let dir = TestDir::new();
+        let path = dir.0.join("journal");
+        let origins = Arc::new(BridgeOrigins::open(&path).unwrap());
+        origins
+            .record_link("!room:example.org", "channel", "$parent", "vector-parent")
+            .unwrap();
+        let (commands, mut rx) = mpsc::channel(4);
+        let bridge = Arc::new(ReactionBridge {
+            origins,
+            journal: Reactions::open(&path).unwrap(),
+            commands,
+            pending: Mutex::new(HashMap::new()),
+        });
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let results = observed.clone();
+        let responder_bridge = bridge.clone();
+        let responder = tokio::spawn(async move {
+            while let Some(Command::React {
+                request_id,
+                emoji,
+                remove,
+                ..
+            }) = rx.recv().await
+            {
+                results.lock().unwrap().push((emoji.clone(), remove));
+                responder_bridge
+                    .acknowledge(&request_id, Some(emoji != "🔥"), None)
+                    .unwrap();
+            }
+        });
+        for id in ["$first", "$second"] {
+            bridge
+                .add("matrix", &room, "community", "channel", id, "$parent", "👍")
+                .await
+                .unwrap();
+        }
+        let reopened = Reactions::open(&path).unwrap();
+        assert_eq!(
+            reopened
+                .count(
+                    "matrix",
+                    "!room:example.org",
+                    "channel",
+                    "vector-parent",
+                    "👍"
+                )
+                .unwrap(),
+            2
+        );
+        drop(reopened);
+        bridge
+            .remove("matrix", &room, "community", "channel", "$first")
+            .await
+            .unwrap();
+        assert_eq!(*observed.lock().unwrap(), vec![("👍".into(), false)]);
+        bridge
+            .remove("matrix", &room, "community", "channel", "$second")
+            .await
+            .unwrap();
+        bridge
+            .add(
+                "matrix",
+                &room,
+                "community",
+                "channel",
+                "$third",
+                "$parent",
+                "🔥",
+            )
+            .await
+            .unwrap();
+        bridge
+            .remove("matrix", &room, "community", "channel", "$third")
+            .await
+            .unwrap();
+        assert_eq!(
+            *observed.lock().unwrap(),
+            vec![
+                ("👍".into(), false),
+                ("👍".into(), true),
+                ("🔥".into(), false),
+            ]
+        );
+        responder.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn vector_reactions_send_one_matrix_event_and_redact_after_last_removal() {
+        let (room, mut requests, server) = test_reaction_room().await;
+        requests.recv().await.unwrap();
+        let dir = TestDir::new();
+        let path = dir.0.join("journal");
+        let origins = Arc::new(BridgeOrigins::open(&path).unwrap());
+        origins
+            .record_link("!room:example.org", "channel", "$parent", "vector-parent")
+            .unwrap();
+        let (commands, _rx) = mpsc::channel(2);
+        let bridge = ReactionBridge {
+            origins,
+            journal: Reactions::open(&path).unwrap(),
+            commands,
+            pending: Mutex::new(HashMap::new()),
+        };
+        for id in ["vector-one", "vector-two"] {
+            bridge
+                .add(
+                    "vector",
+                    &room,
+                    "community",
+                    "channel",
+                    id,
+                    "vector-parent",
+                    "👍",
+                )
+                .await
+                .unwrap();
+        }
+        let send = requests.recv().await.unwrap();
+        assert!(send.contains("/send/m.reaction/"), "{send}");
+        assert!(send.contains(r#""event_id":"$parent""#));
+        assert!(send.contains(r#""key":"👍""#));
+        assert_eq!(
+            bridge
+                .origins
+                .classify(true, "!room:example.org", None, "$bridged-reaction")
+                .await
+                .unwrap(),
+            EventOrigin::Bridge
+        );
+        bridge
+            .remove("vector", &room, "community", "channel", "vector-one")
+            .await
+            .unwrap();
+        assert!(requests.try_recv().is_err());
+        bridge
+            .remove("vector", &room, "community", "channel", "vector-two")
+            .await
+            .unwrap();
+        let redaction = requests.recv().await.unwrap();
+        assert!(
+            redaction.contains("/redact/$bridged-reaction/"),
+            "{redaction}"
+        );
+        server.abort();
     }
 
     #[test]

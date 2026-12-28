@@ -2,7 +2,7 @@
 
 Bidirectionally bridge text messages between Matrix rooms and Vector Concord
 community channels. Multiple one-to-one room/channel mappings are supported.
-Vector direct messages, edits, reactions, and voice channels are not bridged.
+Vector direct messages, edits, and voice channels are not bridged.
 
 The bridge uses the Matrix SDK and Vector's official SDK in separate processes:
 their current SQLite dependencies cannot be linked into one process. Both keep
@@ -139,6 +139,17 @@ The Vector SDK cannot send empty files; those are reported as unavailable.
 Matrix media downloads use the authenticated media endpoint and do not follow
 redirects. Files are re-uploaded to the destination service; keep both
 audiences authorized to receive them.
+
+Standard emoji reactions to bridged messages are forwarded in both directions.
+They appear under the bridge account rather than the original reactor, and
+multiple people reacting with the same emoji share one bridged reaction.
+Removing the last such reaction removes the bridged reaction; an existing
+Vector reaction belonging to the bridge account is left untouched. Custom
+image emoji and reactions to messages without a bridge mapping are not bridged.
+As with messages, reactions from the Vector bridge account itself are ignored
+to prevent echoes. Only reactions observed while the bridge is running are
+counted; older or missed reactions are not reconciled. Failed reaction sends
+or removals are logged, not retried.
 
 Stores created before session persistence do not contain this session file and
 cannot automatically recover their original device session. If login fails with

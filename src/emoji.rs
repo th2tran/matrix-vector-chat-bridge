@@ -1,5 +1,15 @@
 use std::collections::HashSet;
 
+pub fn reaction(value: &str) -> Option<String> {
+    let value = match value {
+        "+" => "👍",
+        "-" => "👎",
+        _ => value,
+    };
+    let converted = convert_shortcodes(value, &HashSet::new());
+    emojis::get(&converted).map(|emoji| emoji.as_str().to_owned())
+}
+
 pub fn convert_shortcodes(text: &str, custom: &HashSet<String>) -> String {
     let mut output = String::with_capacity(text.len());
     let mut offset = 0;
@@ -78,6 +88,15 @@ mod tests {
             "Hi 🔥 👍 ❤️ 👩🏽‍💻 :unknown:"
         );
         assert_eq!(convert_shortcodes(":fire::fire:", &HashSet::new()), "🔥🔥");
+    }
+
+    #[test]
+    fn reactions_accept_only_standard_emoji() {
+        assert_eq!(reaction(":fire:").as_deref(), Some("🔥"));
+        assert_eq!(reaction("+").as_deref(), Some("👍"));
+        assert_eq!(reaction("👩🏽‍💻").as_deref(), Some("👩🏽‍💻"));
+        assert_eq!(reaction(":custom:"), None);
+        assert_eq!(reaction("hello"), None);
     }
 
     #[test]

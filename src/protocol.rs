@@ -104,6 +104,14 @@ pub enum Command {
         text: String,
         attachment: Option<Attachment>,
     },
+    React {
+        community_id: String,
+        channel_id: String,
+        request_id: String,
+        target: String,
+        emoji: String,
+        remove: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -125,6 +133,18 @@ pub enum Event {
         channel_id: String,
         matrix_event_id: String,
         vector_event_id: String,
+    },
+    Reaction {
+        channel_id: String,
+        reaction_id: String,
+        target: String,
+        emoji: String,
+        removed: bool,
+    },
+    ReactionResult {
+        request_id: String,
+        owned: Option<bool>,
+        error: Option<String>,
     },
 }
 
@@ -168,6 +188,56 @@ mod tests {
     }
 
     #[test]
+    fn reaction_commands_and_events_preserve_ids_and_removal_state() {
+        let command = Command::React {
+            community_id: "community".into(),
+            channel_id: "channel".into(),
+            request_id: "request".into(),
+            target: "target".into(),
+            emoji: "👍".into(),
+            remove: true,
+        };
+        let json = serde_json::to_string(&command).unwrap();
+        match serde_json::from_str(&json).unwrap() {
+            Command::React {
+                request_id,
+                target,
+                emoji,
+                remove,
+                ..
+            } => {
+                assert_eq!(
+                    (request_id.as_str(), target.as_str(), emoji.as_str(), remove),
+                    ("request", "target", "👍", true)
+                );
+            }
+            _ => panic!("expected reaction command"),
+        }
+        let event = Event::Reaction {
+            channel_id: "channel".into(),
+            reaction_id: "reaction".into(),
+            target: "target".into(),
+            emoji: String::new(),
+            removed: true,
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        match serde_json::from_str(&json).unwrap() {
+            Event::Reaction {
+                reaction_id,
+                target,
+                removed,
+                ..
+            } => {
+                assert_eq!(
+                    (reaction_id.as_str(), target.as_str(), removed),
+                    ("reaction", "target", true)
+                );
+            }
+            _ => panic!("expected reaction event"),
+        }
+    }
+
+    #[test]
     fn reply_commands_and_acknowledgements_preserve_message_ids() {
         let command = Command::Send {
             community_id: "community".into(),
@@ -187,7 +257,10 @@ mod tests {
             reply_to,
             attachment,
             ..
-        } = serde_json::from_str(&encoded).unwrap();
+        } = serde_json::from_str(&encoded).unwrap()
+        else {
+            panic!("expected send command")
+        };
         assert_eq!(matrix_event_id, "$matrix");
         assert_eq!(reply_to.as_deref(), Some("vector-parent"));
         assert_eq!(attachment.unwrap().data.as_deref(), Some("YWJj"));
