@@ -19,9 +19,9 @@ reconnection; the bridge does not implement Concord itself.
    existing configuration using `MATRIX_ROOM_ID` and `VECTOR_TARGET_NPUB`
    must be migrated; those settings configure a DM, not a Vector channel.
 3. Invite the Matrix bot to each mapped room. Join the Vector bot account to
-   each mapped community using a Vector client, and give it permission to read
-   and send messages in each mapped channel. For private channels, also grant
-   the bot access to the channel key.
+   each mapped community using a Vector client or the public invite links below,
+   and give it permission to read and send messages in each mapped channel. For
+   private channels, also grant the bot access to the channel key.
 4. Run `cargo run`. Cargo builds the Vector worker automatically and places it
    beside the bridge executable. The first build may take a while.
 
@@ -78,14 +78,33 @@ its `https://vectorapp.io/go#c/<community_id>/<channel_id>` path contains both
 appear only once, but multiple channels may belong to the same community.
 Mappings take effect on restart.
 
+### Mapping Matrix mentions to Nostr users
+
+Optionally copy `nostr-user-mappings.example.json` to
+`nostr-user-mappings.json` and replace the placeholders with valid Nostr
+public keys. The file is a JSON object mapping `@localpart` or a full Matrix
+ID such as `@alice:example.org` to an `npub`. Full IDs take precedence over
+localparts for Matrix user links, and localpart mappings for links apply to all
+homeservers. Plain-text mentions must match a mapping key exactly. Use full IDs
+to distinguish users. Changes take effect on restart; a missing file disables
+this feature, while malformed mappings prevent startup.
+
+Mapped mentions in Matrix text, replies, captions, and edits become Vector's
+`@npub...` mentions. Matrix user links are resolved by their target ID; code
+and other links are left unchanged. The Vector SDK recognizes the npub in
+message content; it does not add a separate Nostr `p` tag for user mentions.
+
+### Community invites
+
 `VECTOR_INVITE_LINKS` is an optional JSON array of **community invite links**
 copied from Vector, not channel links or the community and channel IDs used in
 the mapping file. Each invite must be for a community listed in
 `bridge-mappings.json`. The bot previews each invite and checks its existing
-membership; it does not join communities automatically. If membership is not
-stored locally, it attempts to restore the account's communities. If membership
-still cannot be confirmed, startup fails instead of publishing a join event.
-An invalid invite or an invite for an unmapped community also prevents startup.
+membership. If membership is not stored locally, it attempts to restore the
+account's communities and then joins using the invite if still absent. Joining
+can publish a membership event and consume an invite. If synchronization or
+joining fails, startup fails. An invalid invite or an invite for an unmapped
+community also prevents startup.
 An error mentioning "invite 1" refers to the first entry in the array.
 
 Replace the placeholder below with a real community invite; it is not itself

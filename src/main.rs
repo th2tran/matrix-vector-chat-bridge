@@ -1,6 +1,7 @@
 mod emoji;
 mod formatting;
 mod media;
+mod mentions;
 mod origins;
 mod protocol;
 mod reactions;
@@ -343,6 +344,7 @@ fn matrix_to_vector_message(
     body: &str,
     formatted: Option<&FormattedBody>,
     is_reply: bool,
+    mappings: &mentions::UserMappings,
 ) -> String {
     let markdown = formatting::matrix_to_markdown(body, formatted, is_reply);
     let custom_emoji = matrix_custom_emoji(formatted);
@@ -353,7 +355,7 @@ fn matrix_to_vector_message(
     };
     format!(
         "[{sender}]:{separator}{}",
-        emoji::convert_shortcodes(&markdown, &custom_emoji)
+        mappings.convert(&emoji::convert_shortcodes(&markdown, &custom_emoji))
     )
 }
 
@@ -894,6 +896,9 @@ async fn run() -> Result<()> {
     let mapping_path =
         env::var_os("BRIDGE_MAPPINGS_FILE").unwrap_or_else(|| "./bridge-mappings.json".into());
     let (mappings, routes) = load_routes(Path::new(&mapping_path))?;
+    let user_mappings = Arc::new(mentions::UserMappings::load(Path::new(
+        "./nostr-user-mappings.json",
+    ))?);
     let routes = Arc::new(routes);
     let nostr_keys = Keys::parse(&env::var("NOSTR_NSEC").context("NOSTR_NSEC missing")?)?;
 
@@ -1261,6 +1266,7 @@ async fn run() -> Result<()> {
         let origins = origins.clone();
         let client = room.client().clone();
         let matrix_transfers = matrix_transfers.clone();
+        let user_mappings = user_mappings.clone();
         async move {
             tokio::spawn(async move {
             if let Some(Relation::Replacement(replacement)) = ev.content.relates_to.as_ref() {
@@ -1339,7 +1345,7 @@ async fn run() -> Result<()> {
                         None => return,
                     },
                 };
-                let text = matrix_to_vector_message(ev.sender.localpart(), &body, formatted.as_ref(), false);
+                let text = matrix_to_vector_message(ev.sender.localpart(), &body, formatted.as_ref(), false, &user_mappings);
                 let command = Command::Edit {
                     community_id: community_id.clone(),
                     channel_id: channel_id.clone(),
@@ -1402,7 +1408,7 @@ async fn run() -> Result<()> {
                     &body
                 };
                 let custom_emoji = matrix_custom_emoji(formatted.as_ref());
-                let message = matrix_to_vector_message(ev.sender.localpart(), stripped, formatted.as_ref(), reply_to.is_some());
+                let message = matrix_to_vector_message(ev.sender.localpart(), stripped, formatted.as_ref(), reply_to.is_some(), &user_mappings);
                 let (reply_to, message) = if let Some(parent) = reply_to {
                     let link = wait_for_link(
                         || origins.linked_vector(room.room_id().as_str(), channel_id, parent.as_str()),
@@ -1779,7 +1785,13 @@ mod tests {
         let html = FormattedBody::html(
             r#"<mx-reply><blockquote>earlier</blockquote></mx-reply><h1>Title</h1><p><strong>bold</strong> <code>:fire:</code> <img alt=":rocket:" src="mxc://example/emoji"> :heart:</p>"#,
         );
-        let message = matrix_to_vector_message("alice", "fallback", Some(&html), true);
+        let message = matrix_to_vector_message(
+            "alice",
+            "fallback",
+            Some(&html),
+            true,
+            &mentions::UserMappings::default(),
+        );
         assert!(message.starts_with("[alice]:\n\n# Title"), "{message}");
         assert!(!message.contains("earlier"));
         assert!(message.contains("**bold**"), "{message}");
@@ -1787,7 +1799,13 @@ mod tests {
         assert!(message.contains(":rocket:"), "{message}");
         assert!(message.contains("❤️"), "{message}");
         assert_eq!(
-            matrix_to_vector_message("alice", "plain :fire:", None, false),
+            matrix_to_vector_message(
+                "alice",
+                "plain :fire:",
+                None,
+                false,
+                &mentions::UserMappings::default()
+            ),
             "[alice]: plain 🔥"
         );
     }

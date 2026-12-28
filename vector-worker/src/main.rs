@@ -150,18 +150,33 @@ async fn render_message(bot: &VectorBot, message: &Message) -> String {
     render_mentions(message, &names)
 }
 
-async fn require_existing_membership<F, Fut>(
+async fn ensure_membership<F, Fut, J, JoinFut>(
     joined: bool,
     invite_index: usize,
+    community_id: &str,
     restore: F,
+    join: J,
 ) -> Result<()>
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<bool>>,
+    J: FnOnce() -> JoinFut,
+    JoinFut: Future<Output = Result<String>>,
 {
-    if !joined && !restore().await? {
+    if joined || restore().await? {
+        return Ok(());
+    }
+    let joined_id = join()
+        .await
+        .with_context(|| {
+            format!(
+                "could not join Vector community for invite {}",
+                invite_index + 1
+            )
+        })?;
+    if joined_id != community_id {
         bail!(
-            "Vector invite {}: community membership could not be restored; join the community in Vector first and retry",
+            "Vector invite {} joined a different community than its preview",
             invite_index + 1
         );
     }
@@ -238,20 +253,29 @@ async fn main() -> Result<()> {
         if !communities.contains(preview.community_id.as_str()) {
             bail!("Vector invite {} is not for a mapped community", index + 1);
         }
-        require_existing_membership(preview.joined, index, || async {
-            for warning in bot
-                .sync_communities()
-                .await
-                .context("could not synchronize Vector community memberships")?
-            {
-                eprintln!("Vector community synchronization warning: {warning}");
-            }
-            Ok(bot
-                .communities()
-                .await
-                .iter()
-                .any(|community| community.id() == preview.community_id))
-        })
+        ensure_membership(
+            preview.joined,
+            index,
+            &preview.community_id,
+            || async {
+                for warning in bot
+                    .sync_communities()
+                    .await
+                    .context("could not synchronize Vector community memberships")?
+                {
+                    eprintln!("Vector community synchronization warning: {warning}");
+                }
+                Ok(bot
+                    .communities()
+                    .await
+                    .iter()
+                    .any(|community| community.id() == preview.community_id))
+            },
+            || async {
+                let community = bot.join(link).await?;
+                Ok(community.id().to_owned())
+            },
+        )
         .await?;
     }
 
@@ -729,36 +753,82 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn existing_membership_does_not_trigger_restoration() {
-        require_existing_membership(true, 0, || async {
-            panic!("existing membership should not be synchronized")
-        })
+    async fn existing_membership_does_not_trigger_restoration_or_join() {
+        ensure_membership(
+            true,
+            0,
+            "community",
+            || async { panic!("existing membership should not be synchronized") },
+            || async { panic!("existing membership should not be joined again") },
+        )
         .await
         .unwrap();
     }
 
     #[tokio::test]
-    async fn missing_membership_must_be_restored() {
-        require_existing_membership(false, 0, || async { Ok(true) })
-            .await
-            .unwrap();
-        let error = require_existing_membership(false, 1, || async { Ok(false) })
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("Vector invite 2"));
-        assert!(
-            error
-                .to_string()
-                .contains("join the community in Vector first")
-        );
+    async fn restored_membership_is_not_joined_again() {
+        ensure_membership(
+            false,
+            0,
+            "community",
+            || async { Ok(true) },
+            || async { panic!("restored membership should not be joined again") },
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
-    async fn membership_restoration_errors_are_not_ignored() {
-        let error =
-            require_existing_membership(false, 0, || async { bail!("synchronization failed") })
-                .await
-                .unwrap_err();
+    async fn missing_membership_joins_the_expected_community() {
+        let called = std::cell::Cell::new(false);
+        ensure_membership(
+            false,
+            0,
+            "community",
+            || async { Ok(false) },
+            || async {
+                called.set(true);
+                Ok("community".into())
+            },
+        )
+        .await
+        .unwrap();
+        assert!(called.get());
+        let error = ensure_membership(
+            false,
+            1,
+            "community",
+            || async { Ok(false) },
+            || async { Ok("other".into()) },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("invite 2"));
+        assert!(error.to_string().contains("different community"));
+    }
+
+    #[tokio::test]
+    async fn membership_restoration_and_join_errors_are_not_ignored() {
+        let error = ensure_membership(
+            false,
+            0,
+            "community",
+            || async { bail!("synchronization failed") },
+            || async { panic!("must not join after synchronization fails") },
+        )
+        .await
+        .unwrap_err();
         assert!(error.to_string().contains("synchronization failed"));
+        let error = ensure_membership(
+            false,
+            1,
+            "community",
+            || async { Ok(false) },
+            || async { bail!("join failed") },
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("invite 2"));
+        assert!(format!("{error:#}").contains("join failed"));
     }
 }
