@@ -110,6 +110,12 @@ pub enum Command {
         vector_event_id: String,
         text: String,
     },
+    Delete {
+        community_id: String,
+        channel_id: String,
+        matrix_event_id: String,
+        vector_event_id: String,
+    },
     React {
         community_id: String,
         channel_id: String,
@@ -141,6 +147,16 @@ pub enum Event {
         sender: String,
         text: String,
         edited_at: u64,
+    },
+    Delete {
+        channel_id: String,
+        vector_event_id: String,
+    },
+    DeleteResult {
+        channel_id: String,
+        matrix_event_id: String,
+        vector_event_id: String,
+        error: Option<String>,
     },
     Sent {
         channel_id: String,
@@ -206,6 +222,49 @@ mod tests {
                 assert_eq!(edited_at, 1234);
             }
             _ => panic!("expected edit event"),
+        }
+    }
+
+    #[test]
+    fn deletion_commands_and_events_preserve_message_ids_and_errors() {
+        let command = Command::Delete {
+            community_id: "community".into(),
+            channel_id: "channel".into(),
+            matrix_event_id: "$matrix".into(),
+            vector_event_id: "vector".into(),
+        };
+        let json = serde_json::to_string(&command).unwrap();
+        match serde_json::from_str(&json).unwrap() {
+            Command::Delete {
+                matrix_event_id,
+                vector_event_id,
+                ..
+            } => {
+                assert_eq!(matrix_event_id, "$matrix");
+                assert_eq!(vector_event_id, "vector");
+            }
+            _ => panic!("expected delete command"),
+        }
+
+        let event = Event::DeleteResult {
+            channel_id: "channel".into(),
+            matrix_event_id: "$matrix".into(),
+            vector_event_id: "vector".into(),
+            error: Some("permission denied".into()),
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        match serde_json::from_str(&json).unwrap() {
+            Event::DeleteResult {
+                matrix_event_id,
+                vector_event_id,
+                error,
+                ..
+            } => {
+                assert_eq!(matrix_event_id, "$matrix");
+                assert_eq!(vector_event_id, "vector");
+                assert_eq!(error.as_deref(), Some("permission denied"));
+            }
+            _ => panic!("expected delete result"),
         }
     }
 

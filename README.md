@@ -1,6 +1,6 @@
 # Matrix-Vector Chat Bridge
 
-Bidirectionally bridge text messages and text edits between Matrix rooms and
+Bidirectionally bridge messages, edits, and deletions between Matrix rooms and
 Vector Concord community channels. Multiple one-to-one room/channel mappings
 are supported. Vector direct messages and voice channels are not bridged.
 
@@ -94,6 +94,13 @@ Mapped mentions in Matrix text, replies, captions, and edits become Vector's
 and other links are left unchanged. The Vector SDK recognizes the npub in
 message content; it does not add a separate Nostr `p` tag for user mentions.
 
+Vector `@handles` in messages and edits are rendered as Matrix user links using
+the Matrix bot's homeserver. When a handle is accompanied by an npub, the link
+uses the corresponding Matrix ID from this mapping file; if no mapping matches,
+the handle is left unlinked. Handles without an npub are treated as Matrix
+localparts on the bot's homeserver. Mentions inside code and existing links are
+left unchanged.
+
 ### Community invites
 
 `VECTOR_INVITE_LINKS` is an optional JSON array of **community invite links**
@@ -174,6 +181,13 @@ message. Attachment changes, attachment replacement, and adding or removing
 attachments are not bridged. Edits to unmapped or pre-bridge messages are
 ignored. Edits sent through the bridge account are ignored to prevent loops.
 
+Message deletions are bridged in both directions. Deleting any Matrix message
+part associated with a Vector post deletes the Vector post and removes its
+other bridged Matrix attachment parts. Vector deletions redact all corresponding
+Matrix messages. To delete another user's Vector post, the bridge needs the
+community's message-management permission and must outrank that author;
+otherwise the deletion fails and is logged.
+
 Markdown formatting is bridged for text, captions, and edits. Vector Markdown
 is rendered as Matrix HTML, and Matrix formatted HTML is converted to Markdown
 for Vector. Common formatting such as emphasis, links, lists, headings, quotes,
@@ -205,11 +219,12 @@ and `./data/bridge.log`. On startup, it retains the 10 previous generations as
 
 **Privacy:** bridging republishes messages to the other room's members. Both
 audiences must be authorized to see the messages, even when both sides use
-end-to-end encryption. The bridge only forwards new text messages and ignores
-messages it bridged itself to avoid loops. Vector messages include the sender's
-profile name when available and always retain their npub when known. Profile
-names are not verified identities. Vector user mentions also include the
-resolved profile name alongside the npub when available. Unicode emoji are
+end-to-end encryption. The bridge forwards new messages and mirrors edits and
+deletions, while ignoring its own bridged messages to avoid loops. Vector
+messages include the sender's profile name when available and always retain
+their npub when known. Profile names are not verified identities. Vector user
+mentions also include the resolved profile name alongside the npub when
+available. Unicode emoji are
 preserved, and recognized GitHub-style standard shortcodes such as `:fire:`
 are converted to Unicode on both sides. Unknown and custom image emoji
 shortcodes are left as text; custom emoji images are not bridged. Shortcodes in

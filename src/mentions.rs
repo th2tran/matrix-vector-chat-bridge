@@ -27,7 +27,7 @@ impl UserMappings {
             .with_context(|| format!("invalid Nostr user mapping file {}", path.display()))
     }
 
-    fn parse(json: &str) -> Result<Self> {
+    pub(crate) fn parse(json: &str) -> Result<Self> {
         let mappings: HashMap<String, String> = serde_json::from_str(json)?;
         let mut result = HashMap::new();
         for (user, npub) in mappings {
@@ -57,6 +57,21 @@ impl UserMappings {
                     .and_then(|(local, _)| self.0.get(local))
             })
             .map(String::as_str)
+    }
+
+    pub(crate) fn matrix_user_for_npub(&self, npub: &str) -> Option<&str> {
+        let mut full_ids = self.0.iter().filter_map(|(user, mapped_npub)| {
+            (mapped_npub == npub && user.contains(':')).then_some(user.as_str())
+        });
+        if let Some(user) = full_ids.next() {
+            return full_ids.next().is_none().then_some(user);
+        }
+
+        let mut localparts = self.0.iter().filter_map(|(user, mapped_npub)| {
+            (mapped_npub == npub && !user.contains(':')).then_some(user.as_str())
+        });
+        let user = localparts.next()?;
+        localparts.next().is_none().then_some(user)
     }
 
     fn replace_text(&self, text: &str) -> String {

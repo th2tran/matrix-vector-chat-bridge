@@ -192,6 +192,30 @@ impl BridgeOrigins {
         ).optional().context("failed to find linked Matrix message")
     }
 
+    pub fn linked_matrix_events(
+        &self,
+        room: &str,
+        channel: &str,
+        vector: &str,
+    ) -> Result<Vec<String>> {
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Matrix origin journal lock poisoned"))?;
+        let mut statement = db.prepare(
+            "SELECT matrix_event_id FROM (
+                SELECT matrix_event_id, 0 AS priority FROM message_links
+                    WHERE room_id = ?1 AND channel_id = ?2 AND vector_event_id = ?3
+                UNION ALL
+                SELECT matrix_event_id, part AS priority FROM vector_attachment_parts
+                    WHERE room_id = ?1 AND channel_id = ?2 AND vector_event_id = ?3
+             ) ORDER BY priority",
+        )?;
+        let rows = statement.query_map(params![room, channel, vector], |row| row.get(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("failed to find linked Matrix message events")
+    }
+
     pub fn linked_vector(&self, room: &str, channel: &str, matrix: &str) -> Result<Option<String>> {
         let db = self
             .db

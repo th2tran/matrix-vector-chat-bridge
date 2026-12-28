@@ -16,7 +16,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use protocol::{Attachment, Command, Event, Mapping, PREFIX};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    sync::{Semaphore, mpsc},
+    sync::{Mutex, Semaphore, mpsc},
     task::JoinSet,
 };
 use vector_sdk::{BotEvent, Message, PostOptions, SlimProfile, VectorBot};
@@ -166,14 +166,12 @@ where
     if joined || restore().await? {
         return Ok(());
     }
-    let joined_id = join()
-        .await
-        .with_context(|| {
-            format!(
-                "could not join Vector community for invite {}",
-                invite_index + 1
-            )
-        })?;
+    let joined_id = join().await.with_context(|| {
+        format!(
+            "could not join Vector community for invite {}",
+            invite_index + 1
+        )
+    })?;
     if joined_id != community_id {
         bail!(
             "Vector invite {} joined a different community than its preview",
@@ -222,6 +220,44 @@ async fn set_reaction(
     }
     channel.react(target, emoji).await?;
     Ok(true)
+}
+
+async fn delete_vector_message(
+    bot: &VectorBot,
+    mappings: &[Mapping],
+    community_id: &str,
+    channel_id: &str,
+    target: &str,
+) -> Result<()> {
+    if !mappings
+        .iter()
+        .any(|m| m.community_id == community_id && m.channel_id == channel_id)
+    {
+        bail!("refusing to delete in an unmapped Vector channel");
+    }
+    let message = bot
+        .message(target)
+        .await
+        .context("Vector delete target is unavailable")?;
+    if message.chat_id != channel_id || message.message.unauthorized {
+        bail!("Vector delete target is not an authorized message in the mapped channel");
+    }
+    let community = bot.community(community_id);
+    if !community
+        .channel_infos()
+        .context("cannot read Vector community")?
+        .iter()
+        .any(|channel| channel.channel_id == channel_id && channel.view == "chat")
+    {
+        bail!("Vector delete target is not in a mapped text channel");
+    }
+    let channel = community.channel(channel_id);
+    if message.message.npub.as_deref() == Some(bot.npub()) {
+        channel.delete(target).await
+    } else {
+        channel.hide(target).await
+    }
+    .context("Vector rejected message deletion")
 }
 
 #[tokio::main]
@@ -287,6 +323,7 @@ async fn main() -> Result<()> {
     );
     let (events_tx, mut events_rx) = mpsc::channel::<Event>(2);
     let attachment_transfers = Arc::new(Semaphore::new(2));
+    let delete_echoes = Arc::new(Mutex::new(HashSet::new()));
     let writer = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
         while let Some(event) = events_rx.recv().await {
@@ -300,10 +337,12 @@ async fn main() -> Result<()> {
     });
 
     let listener_events = events_tx.clone();
+    let listener_delete_echoes = delete_echoes.clone();
     let listener = bot.on_event(move |bot, event| {
         let events_tx = listener_events.clone();
         let mapped_channels = mapped_channels.clone();
         let attachment_transfers = attachment_transfers.clone();
+        let delete_echoes = listener_delete_echoes.clone();
         async move {
             let event = match event {
                 BotEvent::Ready { .. } => {
@@ -493,6 +532,28 @@ async fn main() -> Result<()> {
                         })
                     }
                 }
+                BotEvent::Delete {
+                    chat_id,
+                    message_id,
+                    by,
+                    ..
+                } => {
+                    if !mapped_channels.contains_key(&chat_id) {
+                        None
+                    } else if by.as_deref() == Some(bot.npub())
+                        && delete_echoes
+                            .lock()
+                            .await
+                            .remove(&(chat_id.clone(), message_id.clone()))
+                    {
+                        None
+                    } else {
+                        Some(Event::Delete {
+                            channel_id: chat_id,
+                            vector_event_id: message_id,
+                        })
+                    }
+                }
                 BotEvent::ReactionRemoved { chat_id, message, reaction_id, by, .. }
                     if mapped_channels.contains_key(&chat_id)
                         && !message.unauthorized
@@ -520,6 +581,38 @@ async fn main() -> Result<()> {
         let mut lines = BufReader::new(tokio::io::stdin()).lines();
         while let Some(line) = lines.next_line().await? {
             let command: Command = serde_json::from_str(&line).context("invalid bridge command")?;
+            if let Command::Delete {
+                community_id,
+                channel_id,
+                matrix_event_id,
+                vector_event_id,
+            } = command
+            {
+                let delete_key = (channel_id.clone(), vector_event_id.clone());
+                delete_echoes.lock().await.insert(delete_key.clone());
+                let result = delete_vector_message(
+                    &bot,
+                    &mappings,
+                    &community_id,
+                    &channel_id,
+                    &vector_event_id,
+                )
+                .await;
+                let error = result.err().map(|error| format!("{error:#}"));
+                if error.is_some() {
+                    delete_echoes.lock().await.remove(&delete_key);
+                }
+                events_tx
+                    .send(Event::DeleteResult {
+                        channel_id,
+                        matrix_event_id,
+                        vector_event_id,
+                        error,
+                    })
+                    .await
+                    .context("Vector bridge event channel closed")?;
+                continue;
+            }
             if let Command::Edit {
                 community_id,
                 channel_id,
@@ -597,7 +690,7 @@ async fn main() -> Result<()> {
                 attachment,
             } = command
             else {
-                unreachable!("reaction commands are handled above")
+                unreachable!("delete, edit, and reaction commands are handled above")
             };
             if !mappings
                 .iter()

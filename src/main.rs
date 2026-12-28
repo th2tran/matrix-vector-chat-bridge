@@ -394,6 +394,33 @@ fn matrix_message(
     content
 }
 
+async fn redact_matrix_events(
+    room: &Room,
+    event_ids: &[String],
+    except: Option<&str>,
+) -> Result<()> {
+    let mut failures = Vec::new();
+    for event_id in event_ids {
+        if except == Some(event_id.as_str()) {
+            continue;
+        }
+        let event_id: OwnedEventId = event_id
+            .as_str()
+            .try_into()
+            .context("invalid Matrix event ID in message journal")?;
+        if let Err(error) = room.redact(&event_id, None, None).await {
+            failures.push(format!("{event_id}: {error}"));
+        }
+    }
+    if !failures.is_empty() {
+        bail!(
+            "failed to redact linked Matrix message(s): {}",
+            failures.join("; ")
+        );
+    }
+    Ok(())
+}
+
 async fn wait_for_link<F>(mut lookup: F, timeout: Duration) -> Result<Option<String>>
 where
     F: FnMut() -> Result<Option<String>>,
@@ -457,6 +484,7 @@ async fn matrix_quote(room: &Room, event_id: &EventId) -> Option<String> {
 async fn forward_vector_message(
     client: MatrixClient,
     origins: Arc<BridgeOrigins>,
+    user_mappings: Arc<mentions::UserMappings>,
     room_id: OwnedRoomId,
     channel_id: String,
     vector_event_id: String,
@@ -475,6 +503,11 @@ async fn forward_vector_message(
         warn!("Bot is not currently joined to Matrix room {room_id}");
         return Ok(());
     };
+    let server_name = client
+        .user_id()
+        .context("Matrix client is not authenticated")?
+        .server_name()
+        .to_string();
     let mut body = if text.is_empty() {
         format!("[{sender}]")
     } else {
@@ -507,7 +540,13 @@ async fn forward_vector_message(
     } else {
         None
     };
-    let html = formatting::vector_to_html(&sender, &text, fallback_quote.as_deref());
+    let html = formatting::vector_to_html(
+        &sender,
+        &text,
+        fallback_quote.as_deref(),
+        &server_name,
+        &user_mappings,
+    );
     if origins
         .linked_part(room_id.as_str(), &channel_id, &vector_event_id, part)?
         .is_some()
@@ -617,6 +656,7 @@ async fn forward_vector_message(
 async fn forward_vector_edit(
     client: MatrixClient,
     origins: Arc<BridgeOrigins>,
+    user_mappings: Arc<mentions::UserMappings>,
     room_id: OwnedRoomId,
     channel_id: String,
     vector_event_id: String,
@@ -630,6 +670,11 @@ async fn forward_vector_edit(
         warn!("Bot is not currently joined to Matrix room {room_id}");
         return Ok(());
     };
+    let server_name = client
+        .user_id()
+        .context("Matrix client is not authenticated")?
+        .server_name()
+        .to_string();
     let target = wait_for_link(
         || origins.linked_matrix(room_id.as_str(), &channel_id, &vector_event_id),
         REPLY_LINK_WAIT,
@@ -650,7 +695,7 @@ async fn forward_vector_edit(
     } else {
         format!("[{sender}]: {text}")
     };
-    let html = formatting::vector_to_html(&sender, &text, None);
+    let html = formatting::vector_to_html(&sender, &text, None, &server_name, &user_mappings);
 
     let media_caption = EditedContent::MediaCaption {
         caption: Some(body.clone()),
@@ -973,6 +1018,7 @@ async fn run() -> Result<()> {
     let receiver_routes = routes.clone();
     let matrix_sender = matrix_client.clone();
     let sender_origins = origins.clone();
+    let vector_user_mappings = user_mappings.clone();
     let vector_transfers = Arc::new(Semaphore::new(2));
     let receiver_reactions = reaction_bridge.clone();
     let (ready_tx, ready_rx) = oneshot::channel();
@@ -1034,6 +1080,7 @@ async fn run() -> Result<()> {
                         let task = forward_vector_message(
                             matrix_sender.clone(),
                             sender_origins.clone(),
+                            vector_user_mappings.clone(),
                             room_id.clone(),
                             channel_id,
                             vector_event_id,
@@ -1088,6 +1135,7 @@ async fn run() -> Result<()> {
                         forwarding.spawn(forward_vector_edit(
                             matrix_sender.clone(),
                             sender_origins.clone(),
+                            vector_user_mappings.clone(),
                             room_id.clone(),
                             channel_id,
                             vector_event_id,
@@ -1097,6 +1145,80 @@ async fn run() -> Result<()> {
                     } else {
                         warn!("Ignoring Vector edit from unmapped channel {channel_id}");
                     }
+                }
+                Event::Delete {
+                    channel_id,
+                    vector_event_id,
+                } => {
+                    let Some(room_id) = receiver_routes.to_matrix.get(&channel_id) else {
+                        warn!("Ignoring Vector deletion from unmapped channel {channel_id}");
+                        continue;
+                    };
+                    // Finish prior attachment sends before looking up every Matrix part.
+                    while let Some(result) = forwarding.join_next().await {
+                        result.context("Vector-to-Matrix forwarding task failed")??;
+                    }
+                    let event_ids = sender_origins.linked_matrix_events(
+                        room_id.as_str(),
+                        &channel_id,
+                        &vector_event_id,
+                    )?;
+                    let Some(room) = matrix_sender.get_room(room_id) else {
+                        warn!("Bot is not currently joined to Matrix room {room_id}");
+                        continue;
+                    };
+                    forwarding.spawn(async move {
+                        if let Err(error) = redact_matrix_events(&room, &event_ids, None).await {
+                            error!(
+                                "Failed to bridge Vector deletion of {vector_event_id} to Matrix: {error:#}"
+                            );
+                        }
+                        Ok::<(), anyhow::Error>(())
+                    });
+                }
+                Event::DeleteResult {
+                    channel_id,
+                    matrix_event_id,
+                    vector_event_id,
+                    error: Some(error),
+                } => {
+                    warn!(
+                        "Could not delete Vector message {vector_event_id} in channel {channel_id} after Matrix redaction {matrix_event_id}: {error}"
+                    );
+                }
+                Event::DeleteResult {
+                    channel_id,
+                    matrix_event_id,
+                    vector_event_id,
+                    error: None,
+                } => {
+                    let Some(room_id) = receiver_routes.to_matrix.get(&channel_id) else {
+                        warn!("Ignoring Vector deletion result from unmapped channel {channel_id}");
+                        continue;
+                    };
+                    let event_ids = sender_origins.linked_matrix_events(
+                        room_id.as_str(),
+                        &channel_id,
+                        &vector_event_id,
+                    )?;
+                    let Some(room) = matrix_sender.get_room(room_id) else {
+                        warn!("Bot is not currently joined to Matrix room {room_id}");
+                        continue;
+                    };
+                    forwarding.spawn(async move {
+                        if let Err(error) = redact_matrix_events(
+                            &room,
+                            &event_ids,
+                            Some(&matrix_event_id),
+                        )
+                        .await
+                        {
+                            error!(
+                                "Failed to remove other Matrix parts of deleted Vector message {vector_event_id}: {error:#}"
+                            );
+                        }
+                        Ok::<(), anyhow::Error>(())
+                    });
                 }
                 Event::Sent {
                     channel_id,
@@ -1236,9 +1358,13 @@ async fn run() -> Result<()> {
 
     let redaction_routes = routes.clone();
     let redaction_handler = reaction_bridge.clone();
+    let redaction_commands = tx.clone();
+    let redaction_own_id = own_matrix_id.clone();
     matrix_client.add_event_handler(move |ev: OriginalSyncRoomRedactionEvent, room: Room| {
         let routes = redaction_routes.clone();
         let bridge = redaction_handler.clone();
+        let commands = redaction_commands.clone();
+        let own_id = redaction_own_id.clone();
         async move {
             tokio::spawn(async move {
                 let Some((community, channel)) = routes.to_vector.get(room.room_id()) else {
@@ -1247,6 +1373,34 @@ async fn run() -> Result<()> {
                 let Some(target) = ev.content.redacts.as_ref().or(ev.redacts.as_ref()) else {
                     return;
                 };
+                match bridge.origins.linked_vector(
+                    room.room_id().as_str(),
+                    channel,
+                    target.as_str(),
+                ) {
+                    Ok(Some(vector_event_id)) => {
+                        if ev.sender == own_id {
+                            return;
+                        }
+                        if let Err(error) = commands
+                            .send(Command::Delete {
+                                community_id: community.clone(),
+                                channel_id: channel.clone(),
+                                matrix_event_id: target.to_string(),
+                                vector_event_id,
+                            })
+                            .await
+                        {
+                            error!("Failed to queue Matrix-to-Vector deletion: {error}");
+                        }
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        error!("Failed to resolve Matrix redaction target: {error:#}");
+                        return;
+                    }
+                }
                 if let Err(error) = bridge
                     .remove("matrix", &room, community, channel, target.as_str())
                     .await
@@ -1819,6 +1973,7 @@ mod tests {
         forward_vector_message(
             room.client(),
             origins,
+            Arc::new(mentions::UserMappings::default()),
             room.room_id().to_owned(),
             "channel".into(),
             "vector-event".into(),
@@ -1847,6 +2002,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn redacts_linked_matrix_parts_and_skips_the_already_redacted_event() {
+        let (room, mut requests, server) = test_reaction_room().await;
+        requests.recv().await.unwrap();
+        redact_matrix_events(&room, &["$first".into(), "$second".into()], Some("$second"))
+            .await
+            .unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(request.contains("/redact/$first/"), "{request}");
+        assert!(requests.try_recv().is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn vector_edit_sends_formatted_replacement() {
         let (room, mut requests, server) = test_reaction_room().await;
         requests.recv().await.unwrap();
@@ -1858,6 +2029,7 @@ mod tests {
         forward_vector_edit(
             room.client(),
             origins,
+            Arc::new(mentions::UserMappings::default()),
             room.room_id().to_owned(),
             "channel".into(),
             "vector-event".into(),
@@ -1895,6 +2067,7 @@ mod tests {
         forward_vector_edit(
             room.client(),
             origins,
+            Arc::new(mentions::UserMappings::default()),
             room.room_id().to_owned(),
             "channel".into(),
             "vector-media".into(),
@@ -2102,6 +2275,12 @@ mod tests {
                 .unwrap()
                 .as_deref(),
             Some("$second")
+        );
+        assert_eq!(
+            origins
+                .linked_matrix_events("!a:example.org", "channel", "vector")
+                .unwrap(),
+            vec!["$first", "$second"]
         );
         assert_eq!(
             origins
