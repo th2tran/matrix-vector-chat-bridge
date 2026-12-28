@@ -1,6 +1,89 @@
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 
 pub const PREFIX: &str = "VECTOR_BRIDGE:";
+pub const DEFAULT_MAX_ATTACHMENT_SIZE: usize = 20 * 1024 * 1024;
+
+pub fn max_attachment_size(value: Option<&str>) -> anyhow::Result<usize> {
+    let Some(value) = value else {
+        return Ok(DEFAULT_MAX_ATTACHMENT_SIZE);
+    };
+    let mib: usize = value
+        .parse()
+        .map_err(|_| anyhow::anyhow!("MAX_ATTACHMENT_SIZE_MiB must be a positive integer"))?;
+    let size = mib
+        .checked_mul(1024 * 1024)
+        .ok_or_else(|| anyhow::anyhow!("MAX_ATTACHMENT_SIZE_MiB is outside the supported range"))?;
+    if size == 0 || size > (usize::MAX / 4) * 3 - 64 {
+        anyhow::bail!("MAX_ATTACHMENT_SIZE_MiB is outside the supported range");
+    }
+    Ok(size)
+}
+
+pub fn read_max_attachment_size() -> anyhow::Result<usize> {
+    match std::env::var("MAX_ATTACHMENT_SIZE_MiB") {
+        Ok(value) => max_attachment_size(Some(&value)),
+        Err(std::env::VarError::NotPresent) => max_attachment_size(None),
+        Err(error) => Err(anyhow::anyhow!("invalid MAX_ATTACHMENT_SIZE_MiB: {error}")),
+    }
+}
+
+pub fn attachment_name(name: &str, extension: Option<&str>) -> String {
+    let basename = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let mut name: String = basename.chars().filter(|ch| !ch.is_control()).collect();
+    if name.is_empty() || name == "." || name == ".." {
+        name = "attachment".into();
+    }
+    if std::path::Path::new(&name).extension().is_none() {
+        if let Some(extension) =
+            extension
+                .map(|value| value.trim_start_matches('.'))
+                .filter(|value| {
+                    !value.is_empty()
+                        && value.len() <= 16
+                        && value.bytes().all(|c| c.is_ascii_alphanumeric())
+                })
+        {
+            name.push('.');
+            name.push_str(extension);
+        }
+    }
+    name
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Attachment {
+    pub name: String,
+    pub mime_type: String,
+    pub data: Option<String>,
+}
+
+impl Attachment {
+    pub fn decode(&self, max_bytes: usize) -> anyhow::Result<Vec<u8>> {
+        let encoded = self
+            .data
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("attachment data unavailable"))?;
+        if encoded.len() > max_bytes.saturating_add(2) / 3 * 4 {
+            anyhow::bail!("attachment exceeds the configured size limit");
+        }
+        let bytes = STANDARD
+            .decode(encoded)
+            .map_err(|error| anyhow::anyhow!("invalid attachment encoding: {error}"))?;
+        if bytes.len() > max_bytes {
+            anyhow::bail!("attachment exceeds the configured size limit");
+        }
+        Ok(bytes)
+    }
+
+    pub fn unavailable_notice(&self, caption: &str) -> String {
+        if caption.is_empty() {
+            format!("[Attachment unavailable: {}]", self.name)
+        } else {
+            format!("{caption}\n[Attachment unavailable: {}]", self.name)
+        }
+    }
+}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,6 +102,7 @@ pub enum Command {
         matrix_event_id: String,
         reply_to: Option<String>,
         text: String,
+        attachment: Option<Attachment>,
     },
 }
 
@@ -33,6 +117,9 @@ pub enum Event {
         reply_quote: Option<String>,
         sender: String,
         text: String,
+        attachment: Option<Attachment>,
+        part: usize,
+        part_count: usize,
     },
     Sent {
         channel_id: String,
@@ -46,6 +133,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn attachment_limit_uses_mib_and_rejects_invalid_values() {
+        assert_eq!(max_attachment_size(None).unwrap(), 20 * 1024 * 1024);
+        assert_eq!(max_attachment_size(Some("1")).unwrap(), 1024 * 1024);
+        for value in ["0", "-1", "2.5", "bad", "999999999999999999999999999999999"] {
+            assert!(max_attachment_size(Some(value)).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn attachment_names_do_not_include_paths_or_control_characters() {
+        assert_eq!(attachment_name("../../photo", Some("png")), "photo.png");
+        assert_eq!(attachment_name("C:\\tmp\\a.jpg", Some("png")), "a.jpg");
+        assert_eq!(attachment_name("..\n", Some("../bad")), "attachment");
+    }
+
+    #[test]
+    fn attachments_enforce_actual_size_and_report_missing_or_invalid_data() {
+        let mut file = Attachment {
+            name: "test.txt".into(),
+            mime_type: "text/plain".into(),
+            data: Some("YWJjZA==".into()),
+        };
+        assert_eq!(file.decode(4).unwrap(), b"abcd");
+        assert!(file.decode(3).is_err());
+        file.data = Some("!".into());
+        assert!(file.decode(4).is_err());
+        file.data = None;
+        assert!(file.decode(4).is_err());
+        assert_eq!(
+            file.unavailable_notice("caption"),
+            "caption\n[Attachment unavailable: test.txt]"
+        );
+    }
+
+    #[test]
     fn reply_commands_and_acknowledgements_preserve_message_ids() {
         let command = Command::Send {
             community_id: "community".into(),
@@ -53,15 +175,22 @@ mod tests {
             matrix_event_id: "$matrix".into(),
             reply_to: Some("vector-parent".into()),
             text: "reply".into(),
+            attachment: Some(Attachment {
+                name: "photo.png".into(),
+                mime_type: "image/png".into(),
+                data: Some("YWJj".into()),
+            }),
         };
         let encoded = serde_json::to_string(&command).unwrap();
         let Command::Send {
             matrix_event_id,
             reply_to,
+            attachment,
             ..
         } = serde_json::from_str(&encoded).unwrap();
         assert_eq!(matrix_event_id, "$matrix");
         assert_eq!(reply_to.as_deref(), Some("vector-parent"));
+        assert_eq!(attachment.unwrap().data.as_deref(), Some("YWJj"));
 
         let event = Event::Sent {
             channel_id: "channel".into(),
@@ -93,6 +222,9 @@ mod tests {
             reply_quote: Some("parent text".into()),
             sender: "alice".into(),
             text: "reply".into(),
+            attachment: None,
+            part: 0,
+            part_count: 1,
         };
         let encoded = serde_json::to_string(&event).unwrap();
         match serde_json::from_str(&encoded).unwrap() {

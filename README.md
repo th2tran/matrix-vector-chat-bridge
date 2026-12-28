@@ -2,7 +2,7 @@
 
 Bidirectionally bridge text messages between Matrix rooms and Vector Concord
 community channels. Multiple one-to-one room/channel mappings are supported.
-Vector direct messages, files, edits, reactions, and voice channels are not bridged.
+Vector direct messages, edits, reactions, and voice channels are not bridged.
 
 The bridge uses the Matrix SDK and Vector's official SDK in separate processes:
 their current SQLite dependencies cannot be linked into one process. Both keep
@@ -102,6 +102,7 @@ links can grant access; keep them private.
 | `VECTOR_DATA_DIR` | Vector account and community state (default `./vector_store`). |
 | `VECTOR_INVITE_LINKS` | JSON array of community invites (default `[]`). |
 | `BRIDGE_MAPPINGS_FILE` | Path to the mapping JSON file (default `./bridge-mappings.json`). |
+| `MAX_ATTACHMENT_SIZE_MiB` | Maximum size per attachment in MiB (default `20`). |
 
 Use the community's configured relays; the previous `NOSTR_RELAYS` DM setting
 is not used by the Vector SDK. Do not delete either store between runs. Keep
@@ -128,6 +129,16 @@ restarts and are scoped to each mapped room and channel. A reply may wait up to
 (for example, because it predates the bridge), the reply is sent without a
 native relationship, with a plain-text quote if the original text is available;
 the bridge logs a warning. Failed sends are not retried.
+
+Images, audio, video, and other files are bridged in both directions, including
+captions. A Vector message containing multiple attachments is sent as separate
+Matrix messages, with its caption on the first. Attachments exceeding
+`MAX_ATTACHMENT_SIZE_MiB`, or unavailable during transfer, are replaced with a
+notice and the caption is retained. The limit must be a positive whole number.
+The Vector SDK cannot send empty files; those are reported as unavailable.
+Matrix media downloads use the authenticated media endpoint and do not follow
+redirects. Files are re-uploaded to the destination service; keep both
+audiences authorized to receive them.
 
 Stores created before session persistence do not contain this session file and
 cannot automatically recover their original device session. If login fails with

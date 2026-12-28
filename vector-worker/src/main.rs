@@ -12,13 +12,14 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use protocol::{Command, Event, Mapping, PREFIX};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use protocol::{Attachment, Command, Event, Mapping, PREFIX};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     sync::{Semaphore, mpsc},
     task::JoinSet,
 };
-use vector_sdk::{BotEvent, Message, SlimProfile, VectorBot};
+use vector_sdk::{BotEvent, Message, PostOptions, SlimProfile, VectorBot};
 
 fn profile_name(profile: &SlimProfile) -> Option<String> {
     [&profile.display_name, &profile.name, &profile.nickname]
@@ -169,6 +170,7 @@ where
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let max_attachment_size = protocol::read_max_attachment_size()?;
     let mappings: Vec<Mapping> =
         serde_json::from_str(&env::var("BRIDGE_MAPPINGS").context("BRIDGE_MAPPINGS missing")?)
             .context("invalid BRIDGE_MAPPINGS")?;
@@ -218,7 +220,8 @@ async fn main() -> Result<()> {
             .map(|m| (m.channel_id.clone(), m.community_id.clone()))
             .collect(),
     );
-    let (events_tx, mut events_rx) = mpsc::channel::<Event>(100);
+    let (events_tx, mut events_rx) = mpsc::channel::<Event>(2);
+    let attachment_transfers = Arc::new(Semaphore::new(2));
     let writer = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
         while let Some(event) = events_rx.recv().await {
@@ -235,6 +238,7 @@ async fn main() -> Result<()> {
     let listener = bot.on_event(move |bot, event| {
         let events_tx = listener_events.clone();
         let mapped_channels = mapped_channels.clone();
+        let attachment_transfers = attachment_transfers.clone();
         async move {
             let event = match event {
                 BotEvent::Ready { .. } => {
@@ -251,7 +255,7 @@ async fn main() -> Result<()> {
                     if msg.is_group
                         && !msg.is_mine()
                         && !msg.message.unauthorized
-                        && !msg.text().is_empty()
+                        && (!msg.text().is_empty() || !msg.message.attachments.is_empty())
                         && mapped_channels.contains_key(&msg.chat_id) =>
                 {
                     let Some(community) = msg.community() else {
@@ -313,14 +317,72 @@ async fn main() -> Result<()> {
                             None => content,
                         }
                     });
-                    Some(Event::Message {
-                        channel_id: msg.chat_id.clone(),
-                        vector_event_id: msg.message.id.clone(),
-                        reply_to,
-                        reply_quote,
-                        sender,
-                        text,
-                    })
+                    if msg.message.attachments.is_empty() {
+                        Some(Event::Message {
+                            channel_id: msg.chat_id.clone(),
+                            vector_event_id: msg.message.id.clone(),
+                            reply_to,
+                            reply_quote,
+                            sender,
+                            text,
+                            attachment: None,
+                            part: 0,
+                            part_count: 1,
+                        })
+                    } else {
+                        let _permit = match attachment_transfers.acquire_owned().await {
+                            Ok(permit) => permit,
+                            Err(error) => {
+                                eprintln!("Vector attachment transfer unavailable: {error}");
+                                return;
+                            }
+                        };
+                        for (part, file) in msg.message.attachments.iter().enumerate() {
+                            let name = protocol::attachment_name(&file.name, Some(&file.extension));
+                            let mime_type = mime_guess::from_path(&name).first_or_octet_stream().to_string();
+                            let data = if file.size > max_attachment_size.saturating_add(64) as u64 {
+                                eprintln!("Vector attachment {name} exceeds configured size limit");
+                                None
+                            } else {
+                                match tokio::time::timeout(
+                                    Duration::from_secs(180),
+                                    bot.core().download_attachment_within(
+                                        file, msg.message.npub.as_deref(), max_attachment_size.saturating_add(64),
+                                    ),
+                                ).await {
+                                    Ok(Ok(bytes)) if bytes.len() <= max_attachment_size => Some(STANDARD.encode(bytes)),
+                                    Ok(Ok(_)) => {
+                                        eprintln!("Vector attachment {name} exceeds configured size limit");
+                                        None
+                                    }
+                                    Ok(Err(error)) => {
+                                        eprintln!("Could not download Vector attachment {name}: {error}");
+                                        None
+                                    }
+                                    Err(_) => {
+                                        eprintln!("Timed out downloading Vector attachment {name}");
+                                        None
+                                    }
+                                }
+                            };
+                            let event = Event::Message {
+                                channel_id: msg.chat_id.clone(),
+                                vector_event_id: msg.message.id.clone(),
+                                reply_to: reply_to.clone(),
+                                reply_quote: reply_quote.clone(),
+                                sender: sender.clone(),
+                                text: if part == 0 { text.clone() } else { String::new() },
+                                attachment: Some(Attachment { name, mime_type, data }),
+                                part,
+                                part_count: msg.message.attachments.len(),
+                            };
+                            if events_tx.send(event).await.is_err() {
+                                eprintln!("Vector bridge event channel closed");
+                                break;
+                            }
+                        }
+                        None
+                    }
                 }
                 _ => None,
             };
@@ -341,6 +403,7 @@ async fn main() -> Result<()> {
                 matrix_event_id,
                 reply_to,
                 text,
+                attachment,
             } = serde_json::from_str(&line).context("invalid bridge command")?;
             if !mappings
                 .iter()
@@ -362,9 +425,41 @@ async fn main() -> Result<()> {
                 continue;
             }
             let channel = community.channel(&channel_id);
-            let result = match reply_to {
-                Some(parent) => channel.reply(&parent, &text).await,
-                None => channel.send(&text).await,
+            let send_text = |text: String| {
+                let channel = &channel;
+                let reply_to = &reply_to;
+                async move {
+                    match reply_to {
+                        Some(parent) => channel.reply(parent, &text).await,
+                        None => channel.send(&text).await,
+                    }
+                }
+            };
+            let result = if let Some(attachment) = attachment {
+                if let Ok(bytes) = attachment.decode(max_attachment_size) {
+                    let mut opts = PostOptions::default().compress(false).caption(text.clone());
+                    if let Some(parent) = &reply_to {
+                        opts = opts.reply_to(parent);
+                    }
+                    match channel.send_bytes(bytes, &attachment.name, opts).await {
+                        Ok(id) => Ok(id),
+                        Err(error) => {
+                            eprintln!(
+                                "Failed to send Vector attachment {}: {error}",
+                                attachment.name
+                            );
+                            send_text(attachment.unavailable_notice(&text)).await
+                        }
+                    }
+                } else {
+                    eprintln!(
+                        "Vector attachment {} was unavailable or exceeded the size limit",
+                        attachment.name
+                    );
+                    send_text(attachment.unavailable_notice(&text)).await
+                }
+            } else {
+                send_text(text).await
             };
             match result {
                 Ok(vector_event_id) if !vector_event_id.is_empty() => {

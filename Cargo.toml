@@ -5,9 +5,12 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 dotenvy = "0.15"
 emojis = "0.9.1"
 matrix-sdk = { version = "0.21", features = ["e2e-encryption", "sqlite"] }
+matrix-sdk-crypto = "0.21"
+mime_guess = "2"
 nostr = { version = "0.45.12", features = ["nip59"] }
 nostr-sdk = "0.45.8"
 ruma-html = "0.10.0"

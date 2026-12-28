@@ -51,6 +51,15 @@ impl BridgeOrigins {
                 vector_event_id TEXT NOT NULL,
                 PRIMARY KEY (room_id, channel_id, matrix_event_id),
                 UNIQUE (room_id, channel_id, vector_event_id)
+            );
+            CREATE TABLE IF NOT EXISTS vector_attachment_parts (
+                room_id TEXT NOT NULL,
+                channel_id TEXT NOT NULL,
+                vector_event_id TEXT NOT NULL,
+                part INTEGER NOT NULL,
+                matrix_event_id TEXT NOT NULL,
+                PRIMARY KEY (room_id, channel_id, vector_event_id, part),
+                UNIQUE (room_id, channel_id, matrix_event_id)
             );",
         )
         .context("failed to initialize Matrix origin journal")?;
@@ -108,6 +117,25 @@ impl BridgeOrigins {
         matrix_event_id: &str,
         vector_event_id: &str,
     ) -> Result<()> {
+        self.record_matrix_part(
+            room_id,
+            channel_id,
+            transaction_id,
+            matrix_event_id,
+            vector_event_id,
+            0,
+        )
+    }
+
+    pub fn record_matrix_part(
+        &self,
+        room_id: &str,
+        channel_id: &str,
+        transaction_id: &str,
+        matrix_event_id: &str,
+        vector_event_id: &str,
+        part: usize,
+    ) -> Result<()> {
         let mut db = self
             .db
             .lock()
@@ -118,13 +146,20 @@ impl BridgeOrigins {
         if !Self::update_event(&transaction, room_id, transaction_id, matrix_event_id)? {
             bail!("Matrix send transaction disappeared from origin journal");
         }
-        Self::insert_link(
-            &transaction,
-            room_id,
-            channel_id,
-            matrix_event_id,
-            vector_event_id,
-        )?;
+        if part == 0 {
+            Self::insert_link(
+                &transaction,
+                room_id,
+                channel_id,
+                matrix_event_id,
+                vector_event_id,
+            )?;
+        } else {
+            transaction.execute(
+                "INSERT INTO vector_attachment_parts (room_id, channel_id, vector_event_id, part, matrix_event_id) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![room_id, channel_id, vector_event_id, part, matrix_event_id],
+            ).context("failed to record Vector attachment part")?;
+        }
         transaction
             .commit()
             .context("failed to commit bridged message IDs")?;
@@ -137,7 +172,10 @@ impl BridgeOrigins {
             .lock()
             .map_err(|_| anyhow::anyhow!("Matrix origin journal lock poisoned"))?;
         db.query_row(
-            "SELECT matrix_event_id FROM message_links WHERE room_id = ?1 AND channel_id = ?2 AND vector_event_id = ?3",
+            "SELECT matrix_event_id FROM (
+                SELECT matrix_event_id, 0 AS priority FROM message_links WHERE room_id = ?1 AND channel_id = ?2 AND vector_event_id = ?3
+                UNION ALL SELECT matrix_event_id, part AS priority FROM vector_attachment_parts WHERE room_id = ?1 AND channel_id = ?2 AND vector_event_id = ?3
+             ) ORDER BY priority LIMIT 1",
             params![room, channel, vector],
             |row| row.get(0),
         ).optional().context("failed to find linked Matrix message")
@@ -149,10 +187,38 @@ impl BridgeOrigins {
             .lock()
             .map_err(|_| anyhow::anyhow!("Matrix origin journal lock poisoned"))?;
         db.query_row(
-            "SELECT vector_event_id FROM message_links WHERE room_id = ?1 AND channel_id = ?2 AND matrix_event_id = ?3",
+            "SELECT vector_event_id FROM message_links WHERE room_id = ?1 AND channel_id = ?2 AND matrix_event_id = ?3
+             UNION ALL SELECT vector_event_id FROM vector_attachment_parts WHERE room_id = ?1 AND channel_id = ?2 AND matrix_event_id = ?3 LIMIT 1",
             params![room, channel, matrix],
             |row| row.get(0),
         ).optional().context("failed to find linked Vector message")
+    }
+
+    pub fn linked_part(
+        &self,
+        room: &str,
+        channel: &str,
+        vector: &str,
+        part: usize,
+    ) -> Result<Option<String>> {
+        if part == 0 {
+            let db = self
+                .db
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Matrix origin journal lock poisoned"))?;
+            return db.query_row(
+                "SELECT matrix_event_id FROM message_links WHERE room_id = ?1 AND channel_id = ?2 AND vector_event_id = ?3",
+                params![room, channel, vector], |row| row.get(0),
+            ).optional().context("failed to find Vector message");
+        }
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Matrix origin journal lock poisoned"))?;
+        db.query_row(
+            "SELECT matrix_event_id FROM vector_attachment_parts WHERE room_id = ?1 AND channel_id = ?2 AND vector_event_id = ?3 AND part = ?4",
+            params![room, channel, vector, part], |row| row.get(0),
+        ).optional().context("failed to find Vector attachment part")
     }
 
     pub fn record_pending(&self, room_id: &str, transaction_id: &str) -> Result<()> {

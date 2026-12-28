@@ -1,11 +1,12 @@
 mod emoji;
+mod media;
 mod origins;
 mod protocol;
 
 use std::{
     collections::{HashMap, HashSet},
     env, fs,
-    io::{ErrorKind, Write},
+    io::{Cursor, ErrorKind, Write},
     path::Path,
     process::Stdio,
     sync::Arc,
@@ -13,6 +14,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use matrix_sdk::{
     Client as MatrixClient, Room,
     authentication::matrix::MatrixSession,
@@ -22,22 +24,25 @@ use matrix_sdk::{
         events::{
             AnySyncMessageLikeEvent, AnySyncTimelineEvent, SyncMessageLikeEvent,
             relation::Reply as MatrixReply,
-            room::message::{
-                FormattedBody, MessageFormat, MessageType, OriginalSyncRoomMessageEvent, Relation,
-                RoomMessageEventContent, sanitize::remove_plain_reply_fallback,
+            room::{
+                MediaSource,
+                message::{
+                    FormattedBody, MessageFormat, MessageType, OriginalSyncRoomMessageEvent,
+                    Relation, RoomMessageEventContent, sanitize::remove_plain_reply_fallback,
+                },
             },
         },
     },
 };
 use nostr_sdk::prelude::{Keys, ToBech32};
 use origins::{BridgeOrigins, EventOrigin};
-use protocol::{Command, Event, Mapping, PREFIX};
+use protocol::{Attachment, Command, Event, Mapping, PREFIX};
 use ruma_html::{Html, NodeData};
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::Command as ProcessCommand,
-    sync::{mpsc, oneshot},
+    sync::{Semaphore, mpsc, oneshot},
     task::JoinSet,
 };
 use tracing::{error, info, warn};
@@ -46,6 +51,28 @@ use tracing_subscriber::fmt::writer::MakeWriterExt;
 struct Routes {
     to_vector: HashMap<OwnedRoomId, (String, String)>,
     to_matrix: HashMap<String, OwnedRoomId>,
+}
+
+fn sequence_attachment(
+    order: &mut HashMap<(String, String), oneshot::Receiver<()>>,
+    channel: &str,
+    event: &str,
+    part: usize,
+    count: usize,
+) -> Result<(Option<oneshot::Receiver<()>>, oneshot::Sender<()>)> {
+    if count == 0 || part >= count {
+        bail!("Vector worker sent invalid attachment part information");
+    }
+    let key = (channel.to_owned(), event.to_owned());
+    let previous = order.remove(&key);
+    if part > 0 && previous.is_none() {
+        bail!("Vector worker sent attachment parts out of order");
+    }
+    let (finished, next) = oneshot::channel();
+    if part + 1 < count {
+        order.insert(key, next);
+    }
+    Ok((previous, finished))
 }
 
 fn matrix_custom_emoji(formatted: Option<&FormattedBody>) -> HashSet<String> {
@@ -195,6 +222,9 @@ async fn forward_vector_message(
     reply_quote: Option<String>,
     sender: String,
     text: String,
+    attachment: Option<Attachment>,
+    part: usize,
+    max_attachment_size: usize,
 ) -> Result<()> {
     if vector_event_id.is_empty() {
         bail!("Vector message in channel {channel_id} has no event ID");
@@ -203,7 +233,11 @@ async fn forward_vector_message(
         warn!("Bot is not currently joined to Matrix room {room_id}");
         return Ok(());
     };
-    let mut body = format!("[{sender}]: {text}");
+    let mut body = if text.is_empty() {
+        format!("[{sender}]")
+    } else {
+        format!("[{sender}]: {text}")
+    };
     let target: Option<OwnedEventId> = if let Some(parent) = reply_to {
         match wait_for_link(
             || origins.linked_matrix(room_id.as_str(), &channel_id, &parent),
@@ -229,10 +263,61 @@ async fn forward_vector_message(
     } else {
         None
     };
-    let content = matrix_message(body, target);
+    if origins
+        .linked_part(room_id.as_str(), &channel_id, &vector_event_id, part)?
+        .is_some()
+    {
+        warn!("Ignoring duplicate Vector message {vector_event_id} in channel {channel_id}");
+        return Ok(());
+    }
+    let mut content = match attachment {
+        Some(attachment) => {
+            let result = if let Ok(bytes) = attachment.decode(max_attachment_size) {
+                let mime = attachment
+                    .mime_type
+                    .parse()
+                    .unwrap_or(mime_guess::mime::APPLICATION_OCTET_STREAM);
+                let size = bytes.len();
+                let mut reader = Cursor::new(bytes);
+                match tokio::time::timeout(Duration::from_secs(180), async {
+                    client.upload_encrypted_file(&mut reader).await
+                })
+                .await
+                {
+                    Ok(Ok(file)) => media::matrix_media_content(
+                        attachment.name.clone(),
+                        &mime,
+                        size,
+                        body.clone(),
+                        MediaSource::Encrypted(Box::new(file)),
+                    ),
+                    Ok(Err(error)) => Err(error.into()),
+                    Err(_) => Err(anyhow::anyhow!("Matrix attachment upload timed out")),
+                }
+            } else {
+                Err(anyhow::anyhow!(
+                    "attachment was unavailable or exceeded the size limit"
+                ))
+            };
+            match result {
+                Ok(content) => content,
+                Err(error) => {
+                    warn!(
+                        "Cannot upload Vector attachment {} to Matrix: {error:#}",
+                        attachment.name
+                    );
+                    RoomMessageEventContent::text_plain(attachment.unavailable_notice(&body))
+                }
+            }
+        }
+        None => matrix_message(body, None),
+    };
+    if let Some(target) = target {
+        content.relates_to = Some(Relation::Reply(MatrixReply::with_event_id(target)));
+    }
     let _send_guard = origins.send_lock.lock().await;
     if origins
-        .linked_matrix(room_id.as_str(), &channel_id, &vector_event_id)?
+        .linked_part(room_id.as_str(), &channel_id, &vector_event_id, part)?
         .is_some()
     {
         warn!("Ignoring duplicate Vector message {vector_event_id} in channel {channel_id}");
@@ -240,20 +325,31 @@ async fn forward_vector_message(
     }
     let transaction_id = TransactionId::new();
     origins.record_pending(room_id.as_str(), transaction_id.as_str())?;
-    match room
+    let outcome = room
         .send(content)
         .with_transaction_id(transaction_id.clone())
         .await
-    {
-        Ok(result) => {
-            let event_id = result.response.event_id;
-            origins.record_matrix_send(
-                room_id.as_str(),
-                &channel_id,
-                transaction_id.as_str(),
-                event_id.as_str(),
-                &vector_event_id,
-            )?;
+        .map(|result| result.response.event_id);
+    match outcome {
+        Ok(event_id) => {
+            if part == 0 {
+                origins.record_matrix_send(
+                    room_id.as_str(),
+                    &channel_id,
+                    transaction_id.as_str(),
+                    event_id.as_str(),
+                    &vector_event_id,
+                )?;
+            } else {
+                origins.record_matrix_part(
+                    room_id.as_str(),
+                    &channel_id,
+                    transaction_id.as_str(),
+                    event_id.as_str(),
+                    &vector_event_id,
+                    part,
+                )?;
+            }
         }
         Err(error) => {
             error!("Failed to send to Matrix room {room_id}; delivery is uncertain: {error}")
@@ -457,6 +553,7 @@ async fn main() -> std::process::ExitCode {
 }
 
 async fn run() -> Result<()> {
+    let max_attachment_size = protocol::read_max_attachment_size()?;
     let homeserver = env::var("MATRIX_HOMESERVER").context("MATRIX_HOMESERVER missing")?;
     let username = env::var("MATRIX_USERNAME").context("MATRIX_USERNAME missing")?;
     let password = env::var("MATRIX_PASSWORD").context("MATRIX_PASSWORD missing")?;
@@ -519,7 +616,7 @@ async fn run() -> Result<()> {
             error!(target: "vector_worker", "{line}");
         }
     });
-    let (tx, mut rx) = mpsc::channel::<Command>(100);
+    let (tx, mut rx) = mpsc::channel::<Command>(2);
     let mut writer = tokio::spawn(async move {
         while let Some(command) = rx.recv().await {
             let line = serde_json::to_string(&command)?;
@@ -532,11 +629,13 @@ async fn run() -> Result<()> {
     let receiver_routes = routes.clone();
     let matrix_sender = matrix_client.clone();
     let sender_origins = origins.clone();
+    let vector_transfers = Arc::new(Semaphore::new(2));
     let (ready_tx, ready_rx) = oneshot::channel();
     let mut reader = tokio::spawn(async move {
         let mut lines = BufReader::new(stdout).lines();
         let mut ready_tx = Some(ready_tx);
         let mut forwarding = JoinSet::new();
+        let mut attachment_order: HashMap<(String, String), oneshot::Receiver<()>> = HashMap::new();
         loop {
             let line = tokio::select! {
                 line = lines.next_line() => match line? {
@@ -564,9 +663,30 @@ async fn run() -> Result<()> {
                     reply_quote,
                     sender,
                     text,
+                    attachment,
+                    part,
+                    part_count,
                 } => {
                     if let Some(room_id) = receiver_routes.to_matrix.get(&channel_id) {
-                        forwarding.spawn(forward_vector_message(
+                        let (previous, finished) = sequence_attachment(
+                            &mut attachment_order,
+                            &channel_id,
+                            &vector_event_id,
+                            part,
+                            part_count,
+                        )?;
+                        let permit = if attachment.is_some() {
+                            Some(
+                                vector_transfers
+                                    .clone()
+                                    .acquire_owned()
+                                    .await
+                                    .context("Vector transfer semaphore closed")?,
+                            )
+                        } else {
+                            None
+                        };
+                        let task = forward_vector_message(
                             matrix_sender.clone(),
                             sender_origins.clone(),
                             room_id.clone(),
@@ -576,7 +696,21 @@ async fn run() -> Result<()> {
                             reply_quote,
                             sender,
                             text,
-                        ));
+                            attachment,
+                            part,
+                            max_attachment_size,
+                        );
+                        forwarding.spawn(async move {
+                            let _permit = permit;
+                            if let Some(previous) = previous {
+                                previous
+                                    .await
+                                    .context("Previous attachment forwarding failed")?;
+                            }
+                            let result = task.await;
+                            let _ = finished.send(());
+                            result
+                        });
                     } else {
                         warn!("Ignoring Vector message from unmapped channel {channel_id}");
                     }
@@ -609,17 +743,26 @@ async fn run() -> Result<()> {
         .context("Vector worker stopped before becoming ready")?;
 
     let handler_routes = routes.clone();
+    let matrix_transfers = Arc::new(Semaphore::new(2));
     matrix_client.add_event_handler(move |ev: OriginalSyncRoomMessageEvent, room: Room| {
         let tx = tx.clone();
         let routes = handler_routes.clone();
         let own_id = own_matrix_id.clone();
         let origins = origins.clone();
+        let client = room.client().clone();
+        let matrix_transfers = matrix_transfers.clone();
         async move {
             tokio::spawn(async move {
             let reply_to = matrix_reply_target(&ev.content).map(ToOwned::to_owned);
-            if let (Some((community_id, channel_id)), MessageType::Text(text)) =
-                (routes.to_vector.get(room.room_id()), ev.content.msgtype)
-            {
+            if let Some((community_id, channel_id)) = routes.to_vector.get(room.room_id()) {
+                let attachment = media::matrix_attachment(&ev.content.msgtype);
+                let (body, formatted) = match &ev.content.msgtype {
+                    MessageType::Text(text) => (text.body.clone(), text.formatted.clone()),
+                    _ => match &attachment {
+                        Some(file) => (file.caption.clone().unwrap_or_default(), file.formatted.clone()),
+                        None => return,
+                    },
+                };
                 let origin = origins
                     .classify(
                         ev.sender == own_id,
@@ -656,11 +799,11 @@ async fn run() -> Result<()> {
                     }
                 }
                 let stripped = if reply_to.is_some() {
-                    remove_plain_reply_fallback(&text.body)
+                    remove_plain_reply_fallback(&body)
                 } else {
-                    &text.body
+                    &body
                 };
-                let custom_emoji = matrix_custom_emoji(text.formatted.as_ref());
+                let custom_emoji = matrix_custom_emoji(formatted.as_ref());
                 let message = format!("[{}]: {}", ev.sender.localpart(), emoji::convert_shortcodes(stripped, &custom_emoji));
                 let (reply_to, message) = if let Some(parent) = reply_to {
                     let link = wait_for_link(
@@ -671,7 +814,7 @@ async fn run() -> Result<()> {
                         Ok(Some(link)) => (Some(link), message),
                         Ok(None) => {
                             warn!("No bridged Vector message found for Matrix reply target {parent} in {}; forwarding without a native reply", room.room_id());
-                            let legacy_quote = &text.body[..text.body.len() - stripped.len()];
+                            let legacy_quote = &body[..body.len() - stripped.len()];
                             let fallback = if !legacy_quote.is_empty() {
                                 format!("{}{message}", emoji::convert_shortcodes(legacy_quote, &custom_emoji))
                             } else if let Some(quote) = matrix_quote(&room, &parent).await {
@@ -689,12 +832,35 @@ async fn run() -> Result<()> {
                 } else {
                     (None, message)
                 };
+                let _permit = if attachment.is_some() {
+                    match matrix_transfers.acquire_owned().await {
+                        Ok(permit) => Some(permit),
+                        Err(error) => {
+                            error!("Matrix attachment transfer unavailable: {error}");
+                            return;
+                        }
+                    }
+                } else { None };
+                let attachment = if let Some(file) = attachment {
+                    let extension = mime_guess::get_mime_extensions_str(&file.mime_type)
+                        .and_then(|extensions| extensions.first()).copied();
+                    let name = protocol::attachment_name(&file.name, extension);
+                    let data = match media::download_matrix(&client, &file, max_attachment_size).await {
+                        Ok(bytes) => Some(STANDARD.encode(bytes)),
+                        Err(error) => {
+                            warn!("Cannot download Matrix attachment {name}: {error:#}");
+                            None
+                        }
+                    };
+                    Some(Attachment { name, mime_type: file.mime_type, data })
+                } else { None };
                 let command = Command::Send {
                     community_id: community_id.clone(),
                     channel_id: channel_id.clone(),
                     matrix_event_id: ev.event_id.to_string(),
                     reply_to,
                     text: message,
+                    attachment,
                 };
                 if let Err(e) = tx.send(command).await {
                     error!("Failed to queue Matrix-to-Vector message: {e}");
@@ -905,6 +1071,92 @@ mod tests {
                 .unwrap(),
             EventOrigin::Uncertain
         );
+    }
+
+    #[tokio::test]
+    async fn vector_attachment_parts_map_back_to_the_same_parent() {
+        let dir = TestDir::new();
+        let path = dir.0.join("journal.sqlite3");
+        let origins = BridgeOrigins::open(&path).unwrap();
+        origins.record_pending("!a:example.org", "first").unwrap();
+        origins
+            .record_matrix_part("!a:example.org", "channel", "first", "$first", "vector", 0)
+            .unwrap();
+        origins.record_pending("!a:example.org", "second").unwrap();
+        origins
+            .record_matrix_part(
+                "!a:example.org",
+                "channel",
+                "second",
+                "$second",
+                "vector",
+                1,
+            )
+            .unwrap();
+        drop(origins);
+        let origins = BridgeOrigins::open(&path).unwrap();
+        assert_eq!(
+            origins
+                .linked_matrix("!a:example.org", "channel", "vector")
+                .unwrap()
+                .as_deref(),
+            Some("$first")
+        );
+        assert_eq!(
+            origins
+                .linked_vector("!a:example.org", "channel", "$second")
+                .unwrap()
+                .as_deref(),
+            Some("vector")
+        );
+        assert_eq!(
+            origins
+                .linked_part("!a:example.org", "channel", "vector", 1)
+                .unwrap()
+                .as_deref(),
+            Some("$second")
+        );
+        assert_eq!(
+            origins
+                .classify(true, "!a:example.org", None, "$second")
+                .await
+                .unwrap(),
+            EventOrigin::Bridge
+        );
+        assert_eq!(
+            origins
+                .linked_vector("!b:example.org", "channel", "$second")
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn vector_attachment_parts_wait_for_previous_parts() {
+        let mut order = HashMap::new();
+        let (first_previous, first_done) =
+            sequence_attachment(&mut order, "channel", "vector", 0, 3).unwrap();
+        let (second_previous, second_done) =
+            sequence_attachment(&mut order, "channel", "vector", 1, 3).unwrap();
+        let (third_previous, _third_done) =
+            sequence_attachment(&mut order, "channel", "vector", 2, 3).unwrap();
+        assert!(first_previous.is_none());
+        assert!(order.is_empty());
+        let mut second_previous = second_previous.unwrap();
+        let mut third_previous = third_previous.unwrap();
+        assert!(matches!(
+            second_previous.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            third_previous.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        first_done.send(()).unwrap();
+        second_previous.await.unwrap();
+        second_done.send(()).unwrap();
+        third_previous.await.unwrap();
+        assert!(sequence_attachment(&mut order, "channel", "vector", 1, 2).is_err());
     }
 
     #[test]
