@@ -2322,6 +2322,7 @@ dependencies = [
  "matrix-sdk",
  "nostr",
  "nostr-sdk",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",

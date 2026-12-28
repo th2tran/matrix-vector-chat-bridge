@@ -8,4 +8,5 @@
 /data/bridge.log*
 /bridge-mappings.json
 .matrix-session.json
+.bridge-origins.sqlite3*
 /.idea/

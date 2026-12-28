@@ -25,6 +25,10 @@ reconnection; the bridge does not implement Concord itself.
 4. Run `cargo run`. Cargo builds the Vector worker automatically and places it
    beside the bridge executable. The first build may take a while.
 
+For development, install `cargo-watch` with `cargo install cargo-watch`, then run
+`cargo watch -x run` to rebuild and restart on source changes. Stop any existing
+bridge instance first; only one instance should use the Matrix store.
+
 ### Mapping rooms to channels
 
 Edit `bridge-mappings.json`, a JSON array of mappings. Set
@@ -83,6 +87,14 @@ This file contains an access token: keep it private, and back it up together
 with the store. On Unix it is created with owner-only permissions. Use the same
 homeserver and username configuration when restoring it.
 
+The bridge also keeps `.bridge-origins.sqlite3` in the Matrix store to identify
+messages it sent. This allows messages sent from another Matrix device on the
+same account to be forwarded without echoing bridged messages. Keep the journal
+with the store and run only one bridge instance per store. If a Matrix send
+fails with an uncertain outcome and its echo cannot be identified, the bridge
+logs a warning and does not forward ambiguous messages from its own account in
+that room until the send is resolved.
+
 Stores created before session persistence do not contain this session file and
 cannot automatically recover their original device session. If login fails with
 a device mismatch, keep the old store and configure a new, empty store; the new
@@ -97,10 +109,10 @@ and `./data/bridge.log`. On startup, it retains the 10 previous generations as
 **Privacy:** bridging republishes messages to the other room's members. Both
 audiences must be authorized to see the messages, even when both sides use
 end-to-end encryption. The bridge only forwards new text messages and ignores
-its own messages to avoid loops. Vector messages include the sender's profile
-name when available and always retain their npub when known. Profile names are
-not verified identities. Delivery is best effort; failed sends are logged and
-are not retried.
+messages it bridged itself to avoid loops. Vector messages include the sender's
+profile name when available and always retain their npub when known. Profile
+names are not verified identities. Delivery is best effort; failed sends are
+logged and are not retried.
 
 ## Release
 

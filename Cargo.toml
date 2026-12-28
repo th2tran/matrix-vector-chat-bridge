@@ -9,6 +9,7 @@ dotenvy = "0.15"
 matrix-sdk = { version = "0.21", features = ["e2e-encryption", "sqlite"] }
 nostr = { version = "0.45.12", features = ["nip59"] }
 nostr-sdk = "0.45.8"
+rusqlite = { version = "0.43", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }

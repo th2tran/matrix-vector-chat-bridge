@@ -1,3 +1,4 @@
+mod origins;
 mod protocol;
 
 use std::{
@@ -16,13 +17,14 @@ use matrix_sdk::{
     authentication::matrix::MatrixSession,
     config::SyncSettings,
     ruma::{
-        OwnedRoomId,
+        OwnedRoomId, TransactionId,
         events::room::message::{
             MessageType, OriginalSyncRoomMessageEvent, RoomMessageEventContent,
         },
     },
 };
 use nostr_sdk::prelude::{Keys, ToBech32};
+use origins::{BridgeOrigins, EventOrigin};
 use protocol::{Command, Event, Mapping, PREFIX};
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -259,6 +261,9 @@ async fn run() -> Result<()> {
         .user_id()
         .context("Failed to get Matrix user_id")?
         .to_owned();
+    let origins = Arc::new(BridgeOrigins::open(
+        &Path::new(&store_path).join(".bridge-origins.sqlite3"),
+    )?);
     let initial_sync = matrix_client.sync_once(SyncSettings::default()).await?;
 
     let worker_path = env::current_exe()?
@@ -304,6 +309,7 @@ async fn run() -> Result<()> {
 
     let receiver_routes = routes.clone();
     let matrix_sender = matrix_client.clone();
+    let sender_origins = origins.clone();
     let (ready_tx, ready_rx) = oneshot::channel();
     let mut reader = tokio::spawn(async move {
         let mut lines = BufReader::new(stdout).lines();
@@ -327,8 +333,31 @@ async fn run() -> Result<()> {
                         if let Some(room) = matrix_sender.get_room(room_id) {
                             let content =
                                 RoomMessageEventContent::text_plain(format!("[{sender}]: {text}"));
-                            if let Err(e) = room.send(content).await {
-                                error!("Failed to send to Matrix room {room_id}: {e}");
+                            let _send_guard = sender_origins.send_lock.lock().await;
+                            let transaction_id = TransactionId::new();
+                            sender_origins
+                                .record_pending(room_id.as_str(), transaction_id.as_str())?;
+                            match room
+                                .send(content)
+                                .with_transaction_id(transaction_id.clone())
+                                .await
+                            {
+                                Ok(result) => {
+                                    if !sender_origins.record_event(
+                                        room_id.as_str(),
+                                        transaction_id.as_str(),
+                                        result.response.event_id.as_str(),
+                                    )? {
+                                        bail!(
+                                            "Matrix send transaction disappeared from origin journal"
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    error!(
+                                        "Failed to send to Matrix room {room_id}; delivery is uncertain: {e}"
+                                    );
+                                }
                             }
                         } else {
                             warn!("Bot is not currently joined to Matrix room {room_id}");
@@ -349,13 +378,35 @@ async fn run() -> Result<()> {
         let tx = tx.clone();
         let routes = handler_routes.clone();
         let own_id = own_matrix_id.clone();
+        let origins = origins.clone();
         async move {
-            if ev.sender == own_id {
-                return;
-            }
             if let (Some((community_id, channel_id)), MessageType::Text(text)) =
                 (routes.to_vector.get(room.room_id()), ev.content.msgtype)
             {
+                let origin = origins
+                    .classify(
+                        ev.sender == own_id,
+                        room.room_id().as_str(),
+                        ev.unsigned.transaction_id.as_deref().map(|id| id.as_str()),
+                        ev.event_id.as_str(),
+                    )
+                    .await;
+                match origin {
+                    Ok(EventOrigin::Forward) => {}
+                    Ok(EventOrigin::Bridge) => return,
+                    Ok(EventOrigin::Uncertain) => {
+                        warn!(
+                            "Not forwarding Matrix event {} in {}: an earlier bridge send has an unresolved outcome",
+                            ev.event_id,
+                            room.room_id()
+                        );
+                        return;
+                    }
+                    Err(error) => {
+                        error!("Failed to determine Matrix event origin: {error:#}");
+                        return;
+                    }
+                }
                 let command = Command::Send {
                     community_id: community_id.clone(),
                     channel_id: channel_id.clone(),
@@ -490,6 +541,155 @@ mod tests {
             .unwrap();
         assert_eq!(client.device_id().unwrap().as_str(), "TESTDEVICE");
         assert_eq!(client.user_id().unwrap().as_str(), username);
+    }
+
+    #[tokio::test]
+    async fn bridge_origins_survive_restart_and_allow_other_devices() {
+        let dir = TestDir::new();
+        let path = dir.0.join(".bridge-origins.sqlite3");
+        let room = "!room:example.org";
+        let origins = BridgeOrigins::open(&path).unwrap();
+        origins.record_pending(room, "bridge-txn").unwrap();
+        assert_eq!(
+            origins.classify(false, room, None, "$other").await.unwrap(),
+            EventOrigin::Forward
+        );
+        assert_eq!(
+            origins
+                .classify(true, room, None, "$unknown")
+                .await
+                .unwrap(),
+            EventOrigin::Uncertain
+        );
+        assert_eq!(
+            origins
+                .classify(true, room, Some("bridge-txn"), "$bridge")
+                .await
+                .unwrap(),
+            EventOrigin::Bridge
+        );
+        drop(origins);
+
+        let origins = BridgeOrigins::open(&path).unwrap();
+        assert_eq!(
+            origins.classify(true, room, None, "$bridge").await.unwrap(),
+            EventOrigin::Bridge
+        );
+        assert_eq!(
+            origins
+                .classify(true, room, None, "$other-device")
+                .await
+                .unwrap(),
+            EventOrigin::Forward
+        );
+        assert_eq!(
+            origins
+                .classify(false, room, Some("bridge-txn"), "$someone-else")
+                .await
+                .unwrap(),
+            EventOrigin::Forward
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn matrix_sync_transaction_marks_bridge_message() {
+        let dir = TestDir::new();
+        let origins = BridgeOrigins::open(&dir.0.join("origins.sqlite3")).unwrap();
+        origins.record_pending("!room:example.org", "txn").unwrap();
+        let event: OriginalSyncRoomMessageEvent = serde_json::from_value(serde_json::json!({
+            "type": "m.room.message",
+            "sender": "@bridge:example.org",
+            "event_id": "$bridged",
+            "origin_server_ts": 1,
+            "content": { "msgtype": "m.text", "body": "forwarded message" },
+            "unsigned": { "transaction_id": "txn" }
+        }))
+        .unwrap();
+        assert_eq!(
+            origins
+                .classify(
+                    true,
+                    "!room:example.org",
+                    event
+                        .unsigned
+                        .transaction_id
+                        .as_deref()
+                        .map(|id| id.as_str()),
+                    event.event_id.as_str(),
+                )
+                .await
+                .unwrap(),
+            EventOrigin::Bridge
+        );
+        assert_eq!(
+            origins
+                .classify(true, "!room:example.org", None, "$other-device")
+                .await
+                .unwrap(),
+            EventOrigin::Forward
+        );
+    }
+
+    #[tokio::test]
+    async fn matrix_echo_without_transaction_waits_for_send_response() {
+        let dir = TestDir::new();
+        let origins = Arc::new(BridgeOrigins::open(&dir.0.join("origins.sqlite3")).unwrap());
+        let send_guard = origins.send_lock.lock().await;
+        origins.record_pending("!room:example.org", "txn").unwrap();
+        let receiver_origins = origins.clone();
+        let task = tokio::spawn(async move {
+            receiver_origins
+                .classify(true, "!room:example.org", None, "$sent")
+                .await
+        });
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished());
+        assert!(
+            origins
+                .record_event("!room:example.org", "txn", "$sent")
+                .unwrap()
+        );
+        drop(send_guard);
+        assert_eq!(task.await.unwrap().unwrap(), EventOrigin::Bridge);
+    }
+
+    #[tokio::test]
+    async fn unresolved_matrix_send_does_not_block_other_rooms() {
+        let dir = TestDir::new();
+        let origins = BridgeOrigins::open(&dir.0.join("origins.sqlite3")).unwrap();
+        origins.record_pending("!first:example.org", "txn").unwrap();
+        assert_eq!(
+            origins
+                .classify(true, "!second:example.org", None, "$message")
+                .await
+                .unwrap(),
+            EventOrigin::Forward
+        );
+        assert_eq!(
+            origins
+                .classify(true, "!first:example.org", None, "$message")
+                .await
+                .unwrap(),
+            EventOrigin::Uncertain
+        );
+        assert!(
+            origins
+                .record_event("!first:example.org", "txn", "$delivered")
+                .unwrap()
+        );
+        assert!(
+            origins
+                .record_event("!first:example.org", "txn", "$different")
+                .is_err()
+        );
     }
 
     fn mapping(room: &str, community: char, channel: char) -> String {
